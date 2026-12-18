@@ -365,6 +365,9 @@ struct PoolCollector {
     credits_balance: GaugeVec,
     observed_at: GaugeVec,
     info: GaugeVec,
+    poll_at: GaugeVec,
+    poll_ok: GaugeVec,
+    pool_accounts: GaugeVec,
     /// Serializes scrapes: each one resets then refills the shared gauges.
     scrape: Mutex<()>,
 }
@@ -405,11 +408,14 @@ impl PoolCollector {
                 "Always 1; carries the account's ChatGPT plan",
                 &["account", "plan_type"],
             )?,
+            poll_at: gauge("codexproxy_account_quota_poll_timestamp_seconds", "Unix time of most recent usage poll attempt", &["account"])?,
+            poll_ok: gauge("codexproxy_account_quota_poll_success", "1 if the most recent usage poll succeeded", &["account"])?,
+            pool_accounts: gauge("codexproxy_pool_accounts", "Number of Codex pool accounts in each routing state", &["state"])?,
             scrape: Mutex::new(()),
         })
     }
 
-    fn gauges(&self) -> [&GaugeVec; 6] {
+    fn gauges(&self) -> [&GaugeVec; 9] {
         [
             &self.state,
             &self.used_percent,
@@ -417,6 +423,9 @@ impl PoolCollector {
             &self.credits_balance,
             &self.observed_at,
             &self.info,
+            &self.poll_at,
+            &self.poll_ok,
+            &self.pool_accounts,
         ]
     }
 }
@@ -431,8 +440,16 @@ impl Collector for PoolCollector {
         for g in self.gauges() {
             g.reset();
         }
+        for state in ACCOUNT_STATES {
+            self.pool_accounts.with_label_values(&[state]).set(0.0);
+        }
         for status in (self.source)() {
             let account = &*status.account;
+            self.pool_accounts.with_label_values(&[status.state]).inc();
+            if let Some((at, ok)) = status.poll {
+                self.poll_at.with_label_values(&[account]).set(at as f64);
+                self.poll_ok.with_label_values(&[account]).set(if ok { 1.0 } else { 0.0 });
+            }
             for state in ACCOUNT_STATES {
                 let on = if *state == status.state { 1.0 } else { 0.0 };
                 self.state.with_label_values(&[account, state]).set(on);
@@ -614,6 +631,7 @@ mod tests {
                     .unwrap()
                     .iter()
                     .map(|&(account, state, has_quota)| AccountStatus {
+                        poll: None,
                         account: account.into(),
                         state,
                         quota: has_quota.then(|| QuotaSnapshot {

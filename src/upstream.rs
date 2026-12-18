@@ -3,7 +3,7 @@
 //! a round-robin pool of ChatGPT accounts.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::auth::AuthManager;
@@ -33,11 +33,12 @@ struct PoolEntry {
     /// The account's subscription quota as last reported upstream (the
     /// `x-codex-*` headers of a `/responses` call, or a usage poll), with
     /// when it was observed. Observability only: selection never reads it.
-    quota: Mutex<Option<(Instant, QuotaSnapshot)>>,
+    quota: Mutex<Option<QuotaSnapshot>>,
+    poll: Mutex<Option<(u64, bool)>>,
 }
 
 /// One rate-limit window of an account's subscription quota.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct QuotaWindow {
     /// The window's length (`5h`, `7d`), or its slot name (`primary`,
     /// `secondary`) when upstream didn't say. Length, not slot, because the
@@ -52,7 +53,7 @@ pub struct QuotaWindow {
 
 /// An account's subscription quota, as the real Codex CLI's `/status`
 /// shows it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct QuotaSnapshot {
     pub windows: Vec<QuotaWindow>,
     pub plan_type: Option<String>,
@@ -62,11 +63,13 @@ pub struct QuotaSnapshot {
 }
 
 /// A pool account's state for the metrics scrape.
+#[derive(serde::Serialize)]
 pub struct AccountStatus {
     pub account: Arc<str>,
     /// `ready`, `cooling` or `quota_held`.
     pub state: &'static str,
     pub quota: Option<QuotaSnapshot>,
+    pub poll: Option<(u64, bool)>,
 }
 
 /// Every value `AccountStatus::state` can take, so the scrape can export
@@ -143,26 +146,26 @@ impl PoolEntry {
     }
 
     fn observe_quota(&self, snapshot: QuotaSnapshot) {
-        *self.quota.lock().unwrap() = Some((Instant::now(), snapshot));
-    }
-
-    /// No quota report within `max_age` (or ever) — the poller's cue to
-    /// ask. An account serving traffic stays fresh from response headers
-    /// alone and is never polled while healthy.
-    fn quota_stale(&self, now: Instant, max_age: Duration) -> bool {
-        match *self.quota.lock().unwrap() {
-            Some((seen, _)) => now.saturating_duration_since(seen) >= max_age,
-            None => true,
+        let mut current = self.quota.lock().unwrap();
+        if current
+            .as_ref()
+            .is_none_or(|old| snapshot.observed_at >= old.observed_at)
+        {
+            *current = Some(snapshot);
         }
     }
 }
 
+#[derive(Clone)]
+struct Pool {
+    entries: Vec<Arc<PoolEntry>>,
+    label_hashes: Vec<u64>,
+    ordered: bool,
+}
+
 pub struct Upstream {
     http: reqwest::Client,
-    pool: Vec<PoolEntry>,
-    /// `affinity::fnv1a` of each pool entry's label, in pool order: its
-    /// identity for conversation affinity (see `scan_order`).
-    label_hashes: Vec<u64>,
+    pool: RwLock<Arc<Pool>>,
     /// Round-robin cursor into `pool`. `Relaxed` is enough — entries only
     /// need even distribution across concurrent requests, not a strict order.
     next: AtomicUsize,
@@ -195,6 +198,29 @@ const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
 /// Whole-request timeout for one usage poll. Background work; nothing
 /// waits on it except the next tick.
 const USAGE_POLL_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn pool_order(
+    len: usize,
+    ordered: bool,
+    affinity: Option<u64>,
+    hashes: &[u64],
+    cursor: usize,
+) -> Vec<usize> {
+    if ordered || len < 2 {
+        return (0..len).collect();
+    }
+    match affinity {
+        Some(hash) => crate::affinity::rank_accounts(hash, hashes),
+        None => (0..len)
+            .map(|offset| (cursor % len + offset) % len)
+            .collect(),
+    }
+}
+
+#[test]
+fn managed_order_overrides_conversation_affinity() {
+    assert_eq!(pool_order(3, true, Some(1), &[1, 2, 3], 2), vec![0, 1, 2]);
+}
 
 /// Which upstream endpoint a pool request goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,10 +380,6 @@ impl Upstream {
         http: reqwest::Client,
         accounts: Vec<(Arc<AuthManager>, String)>,
     ) -> Self {
-        assert!(
-            !accounts.is_empty(),
-            "upstream account pool must not be empty"
-        );
         let base_url = cfg.base_url.trim_end_matches('/');
         let responses_url = format!("{base_url}{}", cfg.responses_path);
         let usage_url = format!("{base_url}{}", cfg.usage_path);
@@ -383,18 +405,15 @@ impl Upstream {
             .collect();
         let pool = accounts
             .into_iter()
-            .map(|(auth, label)| PoolEntry {
-                auth,
-                label: label.into(),
-                cooldown_until: Mutex::new(None),
-                quota_exhausted_until: Mutex::new(None),
-                quota: Mutex::new(None),
-            })
+            .map(|(auth, label)| Self::entry(auth, label))
             .collect();
         Self {
             http,
-            pool,
-            label_hashes,
+            pool: RwLock::new(Arc::new(Pool {
+                entries: pool,
+                label_hashes,
+                ordered: false,
+            })),
             next: AtomicUsize::new(0),
             account_cooldown: Duration::from_secs(cfg.account_cooldown_secs),
             responses_url,
@@ -407,53 +426,77 @@ impl Upstream {
         }
     }
 
-    /// The order a request scans the pool in. A request with a conversation
-    /// key (see `crate::affinity`) always gets the same order — its
-    /// conversation's "home" account first, then its own fallbacks (see
-    /// `affinity::rank_accounts`) — so every turn lands on one account while
-    /// it's healthy, and that account's prompt cache keeps serving the
-    /// growing conversation prefix. Keyless requests round-robin from a
-    /// shared cursor. A single-account pool has nothing to choose.
-    fn scan_order(&self, affinity: Option<u64>) -> Vec<usize> {
-        let len = self.pool.len();
-        if len == 1 {
-            return vec![0];
-        }
-        match affinity {
-            Some(hash) => crate::affinity::rank_accounts(hash, &self.label_hashes),
-            None => {
-                let start = self.next.fetch_add(1, Ordering::Relaxed) % len;
-                (0..len).map(|offset| (start + offset) % len).collect()
-            }
-        }
+    fn entry(auth: Arc<AuthManager>, label: String) -> Arc<PoolEntry> {
+        Arc::new(PoolEntry {
+            auth,
+            label: label.into(),
+            cooldown_until: Mutex::new(None),
+            quota_exhausted_until: Mutex::new(None),
+            quota: Mutex::new(None),
+            poll: Mutex::new(None),
+        })
     }
 
-    /// Pick the next account to try, scanning the pool in `order` and
-    /// skipping any already `tried` this sweep: the most usable one by
-    /// `Availability` (ready, else merely cooling, else quota-held — when
-    /// everything is unavailable, trying a shaky account beats refusing the
-    /// request outright; a caller with somewhere better to send it checks
-    /// `unavailable` first). `min_by_key` keeps the first best in scan order,
-    /// so a healthy pool rotates evenly under round-robin and a session stays
-    /// on its home account under affinity. `None` once every account has been
-    /// tried.
-    ///
-    /// Returns the pool index too, so a caller that later sees this account
-    /// fail can start its cooldown. Returns owned handles for the rest (not
-    /// a borrow of `self`) so the caller can `.await` on them freely.
-    fn next_account(
-        &self,
-        order: &[usize],
-        tried: &[bool],
-    ) -> Option<(usize, Arc<AuthManager>, Arc<str>)> {
-        let now = Instant::now();
-        let idx = order
-            .iter()
-            .copied()
-            .filter(|&i| !tried[i])
-            .min_by_key(|&i| self.pool[i].availability(now))?;
-        let entry = &self.pool[idx];
-        Some((idx, entry.auth.clone(), entry.label.clone()))
+    fn snapshot(&self) -> Arc<Pool> {
+        self.pool.read().unwrap().clone()
+    }
+
+    pub fn set_order(&self, order: &[String]) {
+        let mut current = self.pool.write().unwrap();
+        let pool = Arc::make_mut(&mut current);
+        pool.ordered = true;
+        pool.entries.sort_by_key(|e| {
+            order
+                .iter()
+                .position(|id| id == &*e.label)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    pub fn replace_order(&self, order: &[String], additions: Vec<(Arc<AuthManager>, String)>) {
+        let mut current = self.pool.write().unwrap();
+        let pool = Arc::make_mut(&mut current);
+        pool.entries.extend(
+            additions
+                .into_iter()
+                .map(|(auth, label)| Self::entry(auth, label)),
+        );
+        pool.entries
+            .retain(|entry| order.iter().any(|id| id == &*entry.label));
+        pool.entries
+            .sort_by_key(|entry| order.iter().position(|id| id == &*entry.label).unwrap());
+        pool.ordered = true;
+    }
+
+    pub fn add_account(&self, auth: Arc<AuthManager>, label: String) {
+        let mut current = self.pool.write().unwrap();
+        Arc::make_mut(&mut current)
+            .entries
+            .push(Self::entry(auth, label));
+    }
+
+    pub async fn contains_identity(&self, id: &str) -> bool {
+        for entry in &self.snapshot().entries {
+            if entry.auth.account_identity().await.as_deref() == Some(id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn scan_order(&self, pool: &Pool, affinity: Option<u64>) -> Vec<usize> {
+        let cursor = if !pool.ordered && affinity.is_none() {
+            self.next.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
+        pool_order(
+            pool.entries.len(),
+            pool.ordered,
+            affinity,
+            &pool.label_hashes,
+            cursor,
+        )
     }
 
     /// `Some` when no account can serve a request right now — every one is
@@ -470,15 +513,16 @@ impl Upstream {
     pub fn unavailable(&self) -> Option<PoolFailure> {
         let now = Instant::now();
         // Common case first, and it short-circuits on the first ready entry.
-        if self
-            .pool
+        let pool = self.snapshot();
+        if pool
+            .entries
             .iter()
             .any(|entry| entry.availability(now) == Availability::Ready)
         {
             return None;
         }
-        let (entry, worst) = self
-            .pool
+        let (entry, worst) = pool
+            .entries
             .iter()
             .map(|entry| (entry, entry.availability(now)))
             .max_by_key(|(_, availability)| *availability)?;
@@ -508,12 +552,14 @@ impl Upstream {
     /// (a cooldown lapsing is not an event anything else would notice).
     pub fn account_statuses(&self) -> Vec<AccountStatus> {
         let now = Instant::now();
-        self.pool
+        self.snapshot()
+            .entries
             .iter()
             .map(|entry| AccountStatus {
                 account: entry.label.clone(),
                 state: entry.availability(now).as_str(),
-                quota: entry.quota.lock().unwrap().as_ref().map(|(_, q)| q.clone()),
+                quota: entry.quota.lock().unwrap().clone(),
+                poll: *entry.poll.lock().unwrap(),
             })
             .collect()
     }
@@ -574,19 +620,34 @@ impl Upstream {
         client_headers: &reqwest::header::HeaderMap,
         affinity: Option<u64>,
     ) -> Result<ForwardedResponse, PoolFailure> {
-        let pool_len = self.pool.len();
+        let pool = self.snapshot();
+        let pool_len = pool.entries.len();
         let mut tried = vec![false; pool_len];
         let mut last_response = None;
         let mut last_err: Option<PoolFailure> = None;
 
         // Chosen once per request: the sweep below walks the pool in this
         // order, each account at most once.
-        let order = self.scan_order(affinity);
-        while let Some((idx, auth_mgr, account)) = self.next_account(&order, &tried) {
+        let order = self.scan_order(&pool, affinity);
+        while let Some(idx) = order
+            .iter()
+            .copied()
+            .filter(|&i| !tried[i])
+            .min_by_key(|&i| pool.entries[i].availability(Instant::now()))
+        {
             tried[idx] = true;
+            let entry = &pool.entries[idx];
+            let account = entry.label.clone();
 
             match self
-                .try_account(endpoint, &auth_mgr, &account, body.clone(), client_headers)
+                .try_account(
+                    endpoint,
+                    &entry.auth,
+                    &account,
+                    body.clone(),
+                    client_headers,
+                    pool_len == 1,
+                )
                 .await
             {
                 Ok(response) => {
@@ -595,14 +656,14 @@ impl Upstream {
                     // freshness. Not compact/search: see the doc above.
                     if endpoint == Endpoint::Responses {
                         if let Some(quota) = quota_from_headers(response.headers(), unix_now()) {
-                            self.pool[idx].observe_quota(quota);
+                            entry.observe_quota(quota);
                         }
                     }
                     if endpoint == Endpoint::Responses && is_account_failure(response.status()) {
-                        self.pool[idx].start_cooldown(self.account_cooldown);
+                        entry.start_cooldown(self.account_cooldown);
                         let (response, quota) = self.classify_rate_limit(&account, response).await;
                         if let Some(hold) = quota {
-                            self.pool[idx].mark_quota_exhausted(hold.duration);
+                            entry.mark_quota_exhausted(hold.duration);
                             tracing::warn!(
                                 %account,
                                 hold_secs = hold.duration.as_secs(),
@@ -651,7 +712,7 @@ impl Upstream {
                     // colliding round-robin cursor can re-pick it, hit the
                     // `tried[idx]` dedup break, and stop the sweep early —
                     // skipping healthy accounts that were never actually tried.
-                    self.pool[idx].start_cooldown(self.account_cooldown);
+                    entry.start_cooldown(self.account_cooldown);
                     last_err = Some(e);
                 }
             }
@@ -708,7 +769,7 @@ impl Upstream {
     }
 
     /// Run the quota poller until the process exits: every interval, re-check
-    /// each quota-exhausted or idle account against the usage endpoint.
+    /// each account against the usage endpoint, including active accounts.
     /// Spawned once from `main` when `quota_check_interval_secs > 0`.
     pub async fn quota_poll_loop(self: Arc<Self>) {
         let Some(interval) = self.quota_poll_interval else {
@@ -725,37 +786,22 @@ impl Upstream {
         }
     }
 
-    /// One poller pass over the pool. Queried: quota-exhausted accounts (to
-    /// clear the hold early), and accounts with no quota report within the
-    /// poll interval (idle ones — for the usage metrics). An account serving
-    /// traffic is never polled while healthy: its `/responses` headers
-    /// already carry the same report. An account whose hold has already
-    /// lapsed is back in rotation without a check.
-    ///
-    /// Fail-open policy, decided here once: a poll that errors (endpoint
-    /// down, token refresh failed, unparseable body) changes nothing — the
-    /// account stays exhausted and its hold expires on the schedule the 429
-    /// set. Failing toward "try upstream" would reintroduce the wasted
-    /// round-trip on every request for as long as the endpoint is down;
-    /// failing toward "stay exhausted forever" could strand a recovered
-    /// account. Letting the 429's own reset time win is the middle ground.
+    /// One bounded-concurrency pass over all accounts, including active ones.
     pub(crate) async fn poll_quota_once(&self) {
-        let now = Instant::now();
-        let max_age = self.quota_hold_default();
-        // Concurrent, not one after another: a stalled usage GET for one
-        // account must not delay every other account's re-check.
-        let checks = self
-            .pool
-            .iter()
-            .filter(|e| e.is_quota_exhausted(now) || e.quota_stale(now, max_age))
-            .map(|entry| self.poll_account(entry));
-        futures_util::future::join_all(checks).await;
+        use futures_util::StreamExt;
+        let pool = self.snapshot();
+        futures_util::stream::iter(pool.entries.iter())
+            .for_each_concurrent(16, |entry| self.poll_account(entry))
+            .await;
     }
 
     async fn poll_account(&self, entry: &PoolEntry) {
         let account = &entry.label;
         let was_held = entry.is_quota_exhausted(Instant::now());
-        let result = self.fetch_usage(&entry.auth).await;
+        let result = tokio::time::timeout(USAGE_POLL_TIMEOUT, self.fetch_usage(&entry.auth))
+            .await
+            .unwrap_or_else(|_| Err(ProxyError::Upstream("usage poll timed out".into())));
+        *entry.poll.lock().unwrap() = Some((unix_now(), result.is_ok()));
         if let Ok(report) = &result {
             entry.observe_quota(report.quota.clone());
         }
@@ -853,9 +899,17 @@ impl Upstream {
         account: &Arc<str>,
         body: bytes::Bytes,
         client_headers: &reqwest::header::HeaderMap,
+        single_account: bool,
     ) -> Result<reqwest::Response, PoolFailure> {
         let response = self
-            .send_refreshing(endpoint, auth_mgr, account, body.clone(), client_headers)
+            .send_refreshing(
+                endpoint,
+                auth_mgr,
+                account,
+                body.clone(),
+                client_headers,
+                single_account,
+            )
             .await?;
         if !replay::may_be_undecryptable(response.status()) {
             return Ok(response);
@@ -876,8 +930,15 @@ impl Upstream {
             dropped,
             "upstream could not decrypt replayed state from another upstream; retrying once without it"
         );
-        self.send_refreshing(endpoint, auth_mgr, account, stripped, client_headers)
-            .await
+        self.send_refreshing(
+            endpoint,
+            auth_mgr,
+            account,
+            stripped,
+            client_headers,
+            single_account,
+        )
+        .await
     }
 
     /// Send once, and on a 401 force a token refresh and send once more.
@@ -888,6 +949,7 @@ impl Upstream {
         account: &Arc<str>,
         body: bytes::Bytes,
         client_headers: &reqwest::header::HeaderMap,
+        single_account: bool,
     ) -> Result<reqwest::Response, PoolFailure> {
         // A token-refresh failure is an auth failure for this account: the
         // pool can't produce credentials for it, whatever the underlying
@@ -897,7 +959,14 @@ impl Upstream {
             .await
             .map_err(|e| PoolFailure::new(FailureReason::Auth, Some(account.clone()), e))?;
         let response = self
-            .send_once(endpoint, &auth, body.clone(), client_headers, account)
+            .send_once(
+                endpoint,
+                &auth,
+                body.clone(),
+                client_headers,
+                account,
+                single_account,
+            )
             .await?;
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(response);
@@ -908,8 +977,15 @@ impl Upstream {
             .force_refresh_headers()
             .await
             .map_err(|e| PoolFailure::new(FailureReason::Auth, Some(account.clone()), e))?;
-        self.send_once(endpoint, &refreshed, body, client_headers, account)
-            .await
+        self.send_once(
+            endpoint,
+            &refreshed,
+            body,
+            client_headers,
+            account,
+            single_account,
+        )
+        .await
     }
 
     /// The account-identity headers every upstream call carries —
@@ -938,6 +1014,7 @@ impl Upstream {
         body: bytes::Bytes,
         client_headers: &reqwest::header::HeaderMap,
         account: &Arc<str>,
+        single_account: bool,
     ) -> Result<reqwest::Response, PoolFailure> {
         let (url, accept) = match endpoint {
             Endpoint::Responses => (&self.responses_url, "text/event-stream"),
@@ -948,15 +1025,14 @@ impl Upstream {
         // Codex/ChatGPT uses `session-id` for upstream prompt-cache affinity.
         // Generic Responses clients such as OpenCode may only send the body key.
         // Preserve native clients' headers and leave the JSON body unchanged.
-        let synthesized_session_id = if endpoint == Endpoint::Responses
-            && !client_headers.contains_key("session-id")
-        {
-            serde_json::from_slice::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v.get("prompt_cache_key")?.as_str().map(str::to_owned))
-        } else {
-            None
-        };
+        let synthesized_session_id =
+            if endpoint == Endpoint::Responses && !client_headers.contains_key("session-id") {
+                serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("prompt_cache_key")?.as_str().map(str::to_owned))
+            } else {
+                None
+            };
         let mut req = self
             .identity_headers(self.http.post(url), auth)
             .header("Content-Type", "application/json")
@@ -979,7 +1055,7 @@ impl Upstream {
         // upstream when the pool has exactly one account, where "the account
         // handling this request" and "the account that issued the token" are
         // guaranteed to be the same.
-        if self.pool.len() == 1 {
+        if single_account {
             for name in STICKY_ROUTING_REQUEST_HEADERS {
                 if let Some(value) = client_headers.get(*name) {
                     req = req.header(*name, value.clone());
@@ -2144,9 +2220,10 @@ mod tests {
         assert_eq!(fake.usage_calls(), 4);
         assert!(upstream.unavailable().is_none());
 
-        // Nothing exhausted any more: the poller stops asking.
+        // Healthy accounts still get their scheduled usage check.
+        fake.script_usage((200, USAGE_AVAILABLE)).await;
         upstream.poll_quota_once().await;
-        assert_eq!(fake.usage_calls(), 4, "healthy accounts must not be polled");
+        assert_eq!(fake.usage_calls(), 5);
     }
 
     #[test]
@@ -2403,14 +2480,21 @@ mod tests {
             "the other account wasn't asked"
         );
 
-        // A poll asks only the account with no report; the one whose
-        // headers just said it all gets no extra traffic.
+        // A poll asks both accounts, even the one with fresh response headers.
+        fake.script_usage((200, USAGE_AVAILABLE)).await;
         fake.script_usage((200, USAGE_AVAILABLE)).await;
         upstream.poll_quota_once().await;
-        assert_eq!(fake.usage_calls(), 1);
-        assert!(upstream.account_statuses()[1].quota.is_some());
+        assert_eq!(fake.usage_calls(), 2);
+        assert!(upstream
+            .account_statuses()
+            .iter()
+            .all(|s| s.poll.is_some_and(|(_, ok)| ok)));
+        let before = upstream.account_statuses()[1].quota.clone();
+        fake.script_usage((503, "unavailable")).await;
+        fake.script_usage((503, "unavailable")).await;
         upstream.poll_quota_once().await;
-        assert_eq!(fake.usage_calls(), 1, "both reports are fresh now");
+        assert_eq!(fake.usage_calls(), 4);
+        assert_eq!(upstream.account_statuses()[1].quota, before);
     }
 
     #[tokio::test]
@@ -2647,7 +2731,7 @@ mod tests {
             .unwrap();
         let _ = fake.recv().await;
         let remaining = |upstream: &Upstream| {
-            upstream.pool[0]
+            upstream.snapshot().entries[0]
                 .quota_hold_remaining(Instant::now())
                 .expect("account should be under quota hold")
         };

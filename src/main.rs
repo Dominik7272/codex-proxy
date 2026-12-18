@@ -2,6 +2,7 @@
 //! subscription) Responses API over an OpenAI-compatible endpoint, guarded by
 //! client API keys.
 
+mod admin;
 mod affinity;
 mod auth;
 mod config;
@@ -68,6 +69,15 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let http = http_builder.build().context("building HTTP client")?;
+    let admin_credentials = match (std::env::var_os("CODEXPROXY_ADMIN_EMAIL"), std::env::var_os("CODEXPROXY_ADMIN_PASSWORD_FILE")) {
+        (Some(email), Some(path)) => {
+            let email = email.into_string().map_err(|_| anyhow::anyhow!("invalid admin email encoding"))?;
+            let password = std::fs::read_to_string(path).context("reading admin password file")?;
+            Some((email, password))
+        }
+        (None, None) if std::env::var_os("CODEXPROXY_ADMIN_TOKEN").is_none() => None,
+        _ => anyhow::bail!("configure both CODEXPROXY_ADMIN_EMAIL and CODEXPROXY_ADMIN_PASSWORD_FILE to enable the admin UI"),
+    };
 
     // Cloud-deploy convenience: write auth.json from a secret if it's missing.
     // Only ever applies to `upstream.data_dir` itself — additional pool
@@ -81,9 +91,13 @@ async fn main() -> anyhow::Result<()> {
     auth::store::seed_from_env_if_absent(&config.primary_data_dir())
         .context("seeding auth.json from CODEXPROXY_AUTH_JSON")?;
 
-    let pool = config.account_pool();
+    let pool = admin::account_pool(&config)?;
     let mut accounts = Vec::with_capacity(pool.len());
     for (codex_home, label) in pool {
+        if admin_credentials.is_some() && !auth::store::auth_file(&codex_home).exists() {
+            continue;
+        }
+        anyhow::ensure!(!accounts.iter().any(|(_, existing)| existing == &label), "duplicate account label: {label}");
         tracing::info!(codex_home = %codex_home.display(), account = %label, "loading credentials");
         let auth =
             AuthManager::load(&config.upstream, codex_home, http.clone()).with_context(|| {
@@ -93,10 +107,23 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let upstream = Arc::new(Upstream::new(&config.upstream, http.clone(), accounts));
-    // Quota poller: re-checks quota-exhausted accounts against the usage
-    // endpoint so an early/manual reset puts them back in rotation before
-    // the reset time their 429 reported. Idle (no requests at all) while no
-    // account is exhausted. `quota_check_interval_secs = 0` turns it off.
+    let admin = if let Some((email, password)) = admin_credentials {
+        let insecure_http = std::env::var("CODEXPROXY_ADMIN_ALLOW_HTTP").as_deref() == Ok("1");
+        let admin = admin::Admin::load(&config, upstream.clone(), http.clone(), &email,
+            password.trim_end_matches(['\r', '\n']), !insecure_http).await?;
+        let addr = std::env::var("CODEXPROXY_ADMIN_ADDR").unwrap_or_else(|_| "127.0.0.1:9999".into());
+        let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding admin listener {addr}"))?;
+        tracing::info!("admin UI listening on http://{addr}");
+        let admin_router = admin::router(admin.clone());
+        tokio::spawn(async {
+            if let Err(e) = axum::serve(listener, admin_router).with_graceful_shutdown(shutdown_signal()).await {
+                tracing::error!(error = %e, "admin server stopped");
+            }
+        });
+        Some(admin)
+    } else { None };
+    // Poll all accounts for quota telemetry and early/manual resets.
+    // `quota_check_interval_secs = 0` turns the poller off.
     if config.upstream.quota_check_interval_secs > 0 {
         tracing::info!(
             interval_secs = config.upstream.quota_check_interval_secs,
@@ -172,7 +199,7 @@ async fn main() -> anyhow::Result<()> {
             .await
             .with_context(|| format!("binding {addr}"))?;
         tracing::info!("listening on http://{addr}");
-        axum::serve(listener, server::router(state))
+        axum::serve(listener, server::router_with_admin(state, admin))
             .with_graceful_shutdown(shutdown_signal())
             .await
             .context("server error")

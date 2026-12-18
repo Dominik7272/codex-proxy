@@ -404,11 +404,16 @@ fn reject_unknown_model(state: &AppState, ctx: &AccessCtx, model: &str) -> Optio
     )
 }
 
+#[cfg(test)]
 pub fn router(state: AppState) -> Router {
+    router_with_admin(state, None)
+}
+
+pub fn router_with_admin(state: AppState, admin: Option<Arc<crate::admin::Admin>>) -> Router {
     // Lift Axum's 2 MB default body cap to the configured limit so large
     // contexts / base64 images aren't 413'd before we can proxy them.
     let body_limit = state.config.server.max_body_bytes;
-    let auth_layer = middleware::from_fn_with_state(state.config.clone(), require_client_auth);
+    let auth_layer = middleware::from_fn_with_state((state.config.clone(), admin), require_client_auth);
 
     Router::new()
         .route("/health", get(health))
@@ -463,12 +468,22 @@ async fn metrics_handler(State(metrics): State<Arc<Metrics>>) -> Response {
 /// accept potentially-large JSON bodies, so doing this inside the handler would
 /// let unauthenticated clients force buffering up to `max_body_bytes`.
 async fn require_client_auth(
-    State(config): State<Arc<Config>>,
+    State((config, admin)): State<(Arc<Config>, Option<Arc<crate::admin::Admin>>)>,
     headers: HeaderMap,
     mut request: Request,
     next: Next,
 ) -> Result<Response, ProxyError> {
-    let (client, pool_only) = check_client_auth(&config, &headers)?;
+    let (client, pool_only) = match check_client_auth(&config, &headers) {
+        Ok(v) => v,
+        Err(e) => {
+            let key = headers.get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+            match (admin, key) {
+                (Some(admin), Some(key)) => admin.key_match(key.trim()).await.ok_or(e)?,
+                _ => return Err(e),
+            }
+        }
+    };
     let ip = observe::client_ip(&headers);
 
     // Start line: answers "who is calling, from where" for *every* protected
@@ -1146,7 +1161,7 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
 }
 
 /// Length-independent constant-time byte equality.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     // Fold the length difference into the accumulator so unequal lengths never
     // short-circuit; the loop runs over max(len) with wrap-around indexing.
     let mut diff = (a.len() ^ b.len()) as u8;

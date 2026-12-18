@@ -25,7 +25,8 @@ rustls = { version = "=0.23.36", default-features = false }
 futures-util = "0.3"
 async-stream = "0.3"
 bytes = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
+ring = "0.17"
 serde_json = { version = "1", features = ["raw_value"] }
 toml = "0.8"
 tracing = "0.1"

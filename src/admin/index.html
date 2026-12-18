@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Codex Proxy</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body><header><div class="top"><span class="brand"><i></i> Codex Proxy</span><span class="subtle">Administration</span><button id="lock" class="quiet" hidden>Lock</button></div></header>
+<main><div class="intro"><p class="eyebrow">PROXY SETTINGS</p><h1>Accounts &amp; API keys</h1><p>Manage Codex routing and client access.</p></div>
+<form id="login" class="panel sign-in" method="post"><label for="email">Email</label><input id="email" type="email" required maxlength="254" autocomplete="username"><label for="password">Password</label><input id="password" type="password" required maxlength="1024" autocomplete="current-password"><button class="primary">Sign in</button></form>
+<div id="dashboard" hidden>
+<section><div class="section-head"><div><h2>Codex accounts</h2><p id="account-hint">Requests use the first available account in this order.</p></div><div class="account-actions"><button id="edit-accounts">Edit accounts</button><button id="add" hidden>Add account</button><button id="cancel-accounts" hidden>Cancel</button><button id="save-accounts" class="primary" hidden>Save changes</button></div></div>
+<div class="panel scroll"><table><thead><tr><th>Priority</th><th>Account</th><th>Plan</th><th>5-hour usage</th><th>7-day usage</th><th>Status</th></tr></thead><tbody id="accounts"></tbody></table></div>
+<p class="foot" id="poll"></p></section>
+<section><div class="section-head"><div><h2>API keys</h2><p>Keys let clients connect to this proxy.</p></div><button id="create" class="primary">Create key</button></div>
+<div class="panel scroll"><table><thead><tr><th>Name</th><th>Access</th><th>Source</th><th class="right">Actions</th></tr></thead><tbody id="keys"></tbody></table></div></section>
+</div><p id="status" role="status" class="foot"></p></main>
+<dialog id="modal"><form id="action"><div class="dialog-head"><h2 id="dialog-title"></h2><button class="quiet" type="button" id="x" aria-label="Close">×</button></div><div id="fields"></div><p id="dialog-error" role="alert"></p><div class="dialog-actions"><button type="button" id="cancel">Cancel</button><button id="submit" class="primary"></button></div></form></dialog>
+<template id="add-fields"><label for="account-name">Account name</label><input id="account-name" required maxlength="64" placeholder="e.g. Personal"><label for="auth-file">Codex auth.json</label><input id="auth-file" type="file" accept=".json,application/json" required><p class="foot">Upload the auth.json from a Codex subscription login.</p></template>
+<template id="key-fields"><label for="key-name">Key name</label><input id="key-name" required maxlength="64" placeholder="e.g. Open WebUI"><label class="check"><input type="checkbox" id="pool-only"> Codex accounts only <span class="subtle">(no paid fallback)</span></label></template>
+</body></html>

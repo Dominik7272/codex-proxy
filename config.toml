@@ -112,7 +112,7 @@ account_cooldown_secs = 30
 # then clears only when the reported reset passes, and idle accounts' quota
 # metrics go stale).
 usage_path = "/wham/usage"
-quota_check_interval_secs = 600
+quota_check_interval_secs = 60
 # Upstream targets of /v1/responses/compact (OpenAI's stateless history
 # compaction) and /v1/alpha/search (Codex's standalone web search).
 # Pool-only: no fallback.

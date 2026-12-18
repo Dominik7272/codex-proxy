@@ -344,7 +344,7 @@ impl Default for UpstreamConfig {
             usage_path: "/wham/usage".to_string(),
             compact_path: "/codex/responses/compact".to_string(),
             search_path: "/codex/alpha/search".to_string(),
-            quota_check_interval_secs: 600,
+            quota_check_interval_secs: 60,
         }
     }
 }

@@ -87,7 +87,7 @@ pub fn save(codex_home: &Path, auth: &AuthDotJson) -> anyhow::Result<()> {
 
 /// Create/overwrite `path` with owner-only (0600) permissions on Unix, write the
 /// bytes, and fsync before returning so the rename can't expose a partial file.
-fn write_secret(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_secret(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
     let mut opts = std::fs::OpenOptions::new();

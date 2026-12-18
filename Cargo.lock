@@ -274,6 +274,7 @@ dependencies = [
  "os_info",
  "prometheus",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

@@ -56,6 +56,16 @@ harmless on later restarts but also can't be used to *replace* credentials.
 Image tags: `latest`, `v0.4.0`, `sha-<commit>` (GHCR, built on push to `main`
 and on `v*` tags). Pin a digest for anything you care about.
 
+## Admin UI
+
+Set `CODEXPROXY_ADMIN_EMAIL` and `CODEXPROXY_ADMIN_PASSWORD_FILE` to enable the admin listener. Mount the password file read-only as a secret, keep it out of Git, and use at least 12 characters. The proxy derives a salted PBKDF2-SHA256 verifier at startup. Sign-in sets an HttpOnly, SameSite=Strict, Secure cookie for an eight-hour session. Sign-out and proxy restarts invalidate sessions. The previous `CODEXPROXY_ADMIN_TOKEN` no longer grants access.
+
+The listener defaults to `127.0.0.1:9999`; `CODEXPROXY_ADMIN_ADDR` overrides the bind address. Keep it private and put HTTPS in front of it. For Docker, bind inside the container with `CODEXPROXY_ADMIN_ADDR=0.0.0.0:9999` and publish only to host loopback (`127.0.0.1:9999:9999`). Use `CODEXPROXY_ADMIN_ALLOW_HTTP=1` only for isolated development/demo instances or local transport over an SSH tunnel; do not send real credentials over plaintext LAN HTTP.
+
+In **Edit accounts**, stage additions from `codex login` `auth.json` files, removals, and priority changes. **Save changes** applies the whole draft to routing; **Cancel** discards it. Removed accounts no longer receive new traffic; their credential files are retained on disk. New imports are stored under `.proxy-accounts` on the data volume. API key creation and revocation are separate from account editing. A newly issued key is shown once; only its digest is stored. Config/environment keys are still valid and are managed through their original source. Leave the admin credentials configured to keep managed keys and priority active. Back up `proxy-admin.json` and the account folders on the data volume alongside the existing metrics journal. Do not have a CLI or a second instance refresh tokens from the same credential files.
+
+The proxy polls all accounts every 60 seconds by default (`upstream.quota_check_interval_secs`, `0` disables). Quota percentages, reset timestamps, freshness, and poll failures are per account. The upstream response provides percentages without comparable plan capacities, so no combined quota percentage is emitted. Optional [Prometheus recording rules](prometheus-rules.yml) derive Codex-only pool and per-account token/request totals from the existing counters and leave paid fallback usage separate. For dashboard rates, apply `rate()` to the original counters before summing; changing pool membership can change the aggregate totals.
+
 ## Full run (named keys, metrics, fallback)
 
 `CODEXPROXY_API_KEYS` is the quick path, but it **replaces the entire key list
@@ -169,7 +179,7 @@ account_cooldown_secs = 30      # skip a failed pool account this long
 usage_path = "/wham/usage"      # ChatGPT usage endpoint the quota poller reads
 compact_path = "/codex/responses/compact"  # upstream of /v1/responses/compact
 search_path = "/codex/alpha/search"        # upstream of /v1/alpha/search
-quota_check_interval_secs = 600 # re-check quota-exhausted accounts; 0 = off
+quota_check_interval_secs = 60  # poll all accounts; 0 = off
 # [upstream.account_names]      # label pool accounts in logs, by dir basename
 
 [defaults]                      # applied when the client omits the field
@@ -463,12 +473,12 @@ A 429 whose body says `usage_limit_reached` is not a throttle — it's the
 5-hour or weekly Codex quota, with a reset hours or days away. Such an
 account is marked *quota-exhausted* until the reset the 429 reports
 (separately from the 30s cooldown) and skipped by round-robin meanwhile.
-While any account is in that state the proxy polls the ChatGPT usage
-endpoint for it every `upstream.quota_check_interval_secs` (default 600) and
+The proxy polls the ChatGPT usage endpoint for all accounts every
+`upstream.quota_check_interval_secs` (default 60) and
 puts it back in rotation as soon as the report shows headroom again — so a
 reset that lands early (manual reset, plan change) is picked up without
 waiting for the originally reported time. Both the 5h and the weekly window
-count; healthy accounts are never polled; `0` disables polling (the state
+count; `0` disables polling (the state
 then clears only when the reported reset passes). A poll that fails leaves
 the state as it is: the account comes back when its 429 said it would.
 

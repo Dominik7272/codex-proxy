@@ -1,0 +1,19 @@
+groups:
+  - name: codexproxy-account-usage
+    rules:
+      - record: codexproxy_codex_account_tokens_total
+        expr: |
+          sum by (job, instance, account, kind) (
+            codexproxy_tokens_total and on (job, instance, account)
+            (codexproxy_account_state{state="ready"} >= 0)
+          )
+      - record: codexproxy_codex_pool_tokens_total
+        expr: sum without (account) (codexproxy_codex_account_tokens_total)
+      - record: codexproxy_codex_account_requests_total
+        expr: |
+          sum by (job, instance, account, status) (
+            codexproxy_requests_total and on (job, instance, account)
+            (codexproxy_account_state{state="ready"} >= 0)
+          )
+      - record: codexproxy_codex_pool_requests_total
+        expr: sum without (account) (codexproxy_codex_account_requests_total)

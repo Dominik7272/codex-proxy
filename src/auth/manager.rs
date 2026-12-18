@@ -104,6 +104,10 @@ impl AuthManager {
         }))
     }
 
+    pub async fn account_identity(&self) -> Option<String> {
+        self.state.read().await.account_id.clone()
+    }
+
     /// Returns a valid bearer + account id, refreshing first if the token is
     /// expired or about to expire.
     pub async fn headers(&self) -> Result<AuthHeaders, ProxyError> {
