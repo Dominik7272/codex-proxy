@@ -1,7 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const modal = $('modal');
-let latest = null, draft = null, base = [];
+let latest = null, draft = null, base = [], connecting = null;
 let signedIn = false, revision = 0, pending = false, perform = null;
 
 async function api(path, method = 'GET', body) {
@@ -31,9 +31,10 @@ function quota(account, window, interval) {
   const v = account.quota?.windows.find(q => q.label === window);
   const td = el('td', '', 'quota');
   if (!v) { td.textContent = 'Not reported'; return td; }
-  td.append(el('span', `${v.used_percent}%`));
-  const bar = el('progress', '', v.used_percent >= 80 ? 'high' : ''); bar.max = 100; bar.value = v.used_percent;
-  bar.setAttribute('aria-label', `${window} quota used`); td.append(bar);
+  const remaining = Math.min(100, Math.max(0, 100 - v.used_percent));
+  td.append(el('span', `${Number(remaining.toFixed(2))}%`));
+  const bar = el('progress', '', remaining <= 20 ? 'high' : ''); bar.max = 100; bar.value = remaining;
+  bar.setAttribute('aria-label', `${window} quota remaining`); td.append(bar);
   const reset = v.reset_at ? new Date(v.reset_at * 1000).toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) : '';
   const stale = interval && Date.now() / 1000 - account.quota.observed_at > interval * 2;
   if (reset || stale) td.append(el('small', [reset && `Resets ${reset}`, stale && 'Stale'].filter(Boolean).join(' · ')));
@@ -68,7 +69,7 @@ function renderAccounts() {
     if (editing) {
       const remove = button('Remove', () => {
         if (pending) return;
-        draft.splice(i, 1); renderAccounts();
+        discardConnection(a.connection); draft.splice(i, 1); renderAccounts();
         const next = $('accounts').rows[Math.min(i, draft.length - 1)]?.querySelector('.remove-account');
         (next || $('add')).focus();
       }, `Remove ${a.name}`);
@@ -79,7 +80,6 @@ function renderAccounts() {
     $('accounts').append(row);
   });
   if (!rows.length) empty($('accounts'), 6, 'No Codex accounts.');
-  $('poll').textContent = latest?.poll_interval ? `Quota checks every ${latest.poll_interval} seconds. Usage is shown per account.` : 'Scheduled quota checks are off.';
 }
 function render(data) {
   latest = data;
@@ -129,7 +129,7 @@ function openDialog(title, action, template, fn) {
   perform = fn; modal.showModal(); $('fields').querySelector('input')?.focus();
 }
 $('x').onclick = $('cancel').onclick = () => modal.close();
-modal.addEventListener('close', () => { $('fields').replaceChildren(); perform = null; });
+modal.addEventListener('close', () => { stopConnection(); $('fields').replaceChildren(); perform = null; });
 $('action').addEventListener('submit', async e => {
   e.preventDefault(); if (!perform || pending) return; pending = true; $('submit').disabled = true; $('dialog-error').textContent = '';
   try { if (await perform() !== false) modal.close(); }
@@ -142,6 +142,7 @@ $('edit-accounts').onclick = () => {
 };
 $('cancel-accounts').onclick = () => {
   if (pending) return;
+  for (const row of draft ?? []) discardConnection(row.connection);
   draft = null; base = []; renderAccounts(); $('edit-accounts').focus(); status();
 };
 $('save-accounts').onclick = async () => {
@@ -150,21 +151,83 @@ $('save-accounts').onclick = async () => {
   $('save-accounts').disabled = true;
   $('cancel-accounts').disabled = true;
   try {
-    await api('accounts', 'PUT', { base, accounts: draft.map(a => a.id ?? {name: a.name, auth: a.auth}) });
+    await api('accounts', 'PUT', { base, accounts: draft.map(a => a.id ?? (a.connection ? {name: a.name, connection: a.connection} : {name: a.name, auth: a.auth})) });
     draft = null; base = []; latest = null; renderAccounts();
     status('Account changes saved.');
     await refresh(); $('edit-accounts').focus();
   } catch (e) { status(e.message, true); }
   finally { pending = false; $('cancel-accounts').disabled = false; renderAccounts(); }
 };
-$('add').onclick = () => openDialog('Add Codex account', 'Add to draft', 'add-fields', async () => {
-  const name = $('account-name').value.trim();
-  if (!name) throw new Error('Enter an account name.');
-  const file = $('auth-file').files[0]; if (!file || file.size > 60000) throw new Error('Choose an auth.json under 60 KB.');
-  let auth; try { auth = JSON.parse(await file.text()); } catch { throw new Error('Invalid JSON file.'); }
-  if (!auth?.tokens?.access_token || !auth.tokens.refresh_token || !auth.tokens.id_token) throw new Error('Use an auth.json from a Codex subscription login.');
-  draft.push({name, auth}); renderAccounts();
-});
+function connectionPath(id) { return 'device-login/' + encodeURIComponent(id); }
+function discardConnection(id) { if (id && signedIn) api(connectionPath(id), 'DELETE').catch(() => {}); }
+function stopConnection() {
+  const attempt = connecting;
+  connecting = null;
+  if (!attempt) return;
+  clearTimeout(attempt.timer);
+  if (!attempt.staged) discardConnection(attempt.id);
+}
+function connectionError(attempt, err) {
+  if (connecting !== attempt || !modal.open) return;
+  stopConnection();
+  $('device-instructions').hidden = true;
+  $('connect-chatgpt').disabled = false;
+  $('dialog-error').textContent = err.message;
+}
+function pollConnection(attempt, delay) {
+  attempt.timer = setTimeout(async () => {
+    if (connecting !== attempt || !modal.open) return;
+    try {
+      const state = await api(connectionPath(attempt.id), 'POST');
+      if (connecting !== attempt || !modal.open) return;
+      if (!state.ready) return pollConnection(attempt, state.poll_ms);
+      attempt.ready = true;
+      $('device-status').textContent = 'Connected. Add it to the draft to continue.';
+      $('device-link').hidden = true;
+      $('submit').hidden = false;
+      $('submit').focus();
+    } catch (err) { connectionError(attempt, err); }
+  }, delay);
+}
+async function connectAccount() {
+  if (connecting || !$('account-name').reportValidity()) return;
+  const attempt = {};
+  connecting = attempt;
+  $('connect-chatgpt').disabled = true;
+  $('dialog-error').textContent = '';
+  try {
+    const data = await api('device-login', 'POST');
+    attempt.id = data.id;
+    if (connecting !== attempt || !modal.open) return discardConnection(attempt.id);
+    $('file-import').open = false;
+    $('device-link').href = data.url;
+    $('device-link').hidden = false;
+    $('device-code').textContent = data.code;
+    $('device-status').textContent = 'Waiting for approval…';
+    $('device-instructions').hidden = false;
+    $('device-link').focus();
+    pollConnection(attempt, data.poll_ms);
+  } catch (err) { connectionError(attempt, err); }
+}
+$('add').onclick = () => {
+  openDialog('Add Codex account', 'Add to draft', 'add-fields', async () => {
+    const name = $('account-name').value.trim();
+    if (!name) throw new Error('Enter an account name.');
+    if (connecting?.ready) {
+      draft.push({name, connection: connecting.id});
+      connecting.staged = true;
+      renderAccounts();
+      return;
+    }
+    const file = $('auth-file').files[0]; if (!file || file.size > 60000) throw new Error('Choose an auth.json under 60 KB.');
+    let auth; try { auth = JSON.parse(await file.text()); } catch { throw new Error('Invalid JSON file.'); }
+    if (!auth?.tokens?.access_token || !auth.tokens.refresh_token || !auth.tokens.id_token) throw new Error('Use an auth.json from a Codex subscription login.');
+    draft.push({name, auth}); renderAccounts();
+  });
+  $('submit').hidden = true;
+  $('connect-chatgpt').onclick = connectAccount;
+  $('file-import').ontoggle = () => { if ($('file-import')) $('submit').hidden = !$('file-import').open && !connecting?.ready; };
+};
 $('create').onclick = () => openDialog('Create API key', 'Create key', 'key-fields', async () => {
   const data = await api('keys','POST',{ name: $('key-name').value, pool_only: $('pool-only').checked });
   perform = null;

@@ -2,6 +2,7 @@
 //! the exact headers the official client sends, distributing requests across
 //! a round-robin pool of ChatGPT accounts.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,7 +36,10 @@ struct PoolEntry {
     /// when it was observed. Observability only: selection never reads it.
     quota: Mutex<Option<QuotaSnapshot>>,
     poll: Mutex<Option<(u64, bool)>>,
+    models: Mutex<Option<ModelDetails>>,
 }
+
+type ModelDetails = BTreeMap<String, serde_json::Map<String, serde_json::Value>>;
 
 /// One rate-limit window of an account's subscription quota.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -174,6 +178,8 @@ pub struct Upstream {
     compact_url: String,
     search_url: String,
     usage_url: String,
+    models_url: String,
+    cli_version: String,
     /// `None` = polling disabled (`quota_check_interval_secs = 0`).
     quota_poll_interval: Option<Duration>,
     originator: String,
@@ -420,6 +426,8 @@ impl Upstream {
             compact_url,
             search_url,
             usage_url,
+            models_url: format!("{base_url}/codex/models"),
+            cli_version: cfg.cli_version.clone(),
             quota_poll_interval,
             originator: cfg.originator.clone(),
             user_agent,
@@ -434,6 +442,7 @@ impl Upstream {
             quota_exhausted_until: Mutex::new(None),
             quota: Mutex::new(None),
             poll: Mutex::new(None),
+            models: Mutex::new(None),
         })
     }
 
@@ -628,7 +637,26 @@ impl Upstream {
 
         // Chosen once per request: the sweep below walks the pool in this
         // order, each account at most once.
-        let order = self.scan_order(&pool, affinity);
+        let mut order = self.scan_order(&pool, affinity);
+        if let Some(model) = crate::affinity::inspect(&body).model {
+            let known: Vec<_> = order
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    pool.entries[i]
+                        .models
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|models| models.contains_key(model.as_str()))
+                })
+                .collect();
+            // Explicitly configured models and pre-refresh requests keep the
+            // existing routing behavior when there is no catalog match.
+            if !known.is_empty() {
+                order = known;
+            }
+        }
         while let Some(idx) = order
             .iter()
             .copied()
@@ -766,6 +794,121 @@ impl Upstream {
     /// a fixed default otherwise.
     fn quota_hold_default(&self) -> Duration {
         self.quota_poll_interval.unwrap_or(QUOTA_HOLD_DEFAULT)
+    }
+
+    pub fn catalog_models(&self) -> Option<BTreeSet<String>> {
+        let mut union: Option<BTreeSet<String>> = None;
+        for entry in &self.snapshot().entries {
+            if let Some(models) = entry.models.lock().unwrap().as_ref() {
+                union
+                    .get_or_insert_with(BTreeSet::new)
+                    .extend(models.keys().cloned());
+            }
+        }
+        union
+    }
+
+    pub fn model_details(&self) -> Vec<(Arc<str>, ModelDetails)> {
+        self.snapshot()
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let models = entry.models.lock().unwrap().clone()?;
+                Some((entry.label.clone(), models))
+            })
+            .collect()
+    }
+
+    pub async fn model_poll_loop(self: Arc<Self>) {
+        let mut ticker = tokio::time::interval(Duration::from_secs(600));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            self.refresh_models().await;
+        }
+    }
+
+    async fn refresh_models(&self) {
+        use futures_util::StreamExt;
+        let pool = self.snapshot();
+        futures_util::stream::iter(&pool.entries).for_each_concurrent(16, |entry| async move {
+            match tokio::time::timeout(Duration::from_secs(15), self.fetch_models(&entry.auth)).await {
+                Ok(Ok(models)) => {
+                    tracing::debug!(account = %entry.label, count = models.len(), "model catalog refreshed");
+                    *entry.models.lock().unwrap() = Some(models);
+                }
+                Ok(Err(err)) => tracing::warn!(account = %entry.label, error = %err, "model catalog refresh failed; keeping cached catalog"),
+                Err(_) => tracing::warn!(account = %entry.label, "model catalog refresh timed out; keeping cached catalog"),
+            }
+        }).await;
+    }
+
+    async fn fetch_models(&self, auth: &AuthManager) -> anyhow::Result<ModelDetails> {
+        #[derive(serde::Deserialize)]
+        struct Model {
+            slug: String,
+            visibility: String,
+            #[serde(flatten)]
+            details: serde_json::Map<String, serde_json::Value>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Catalog {
+            models: Vec<Model>,
+        }
+        let headers = auth.headers().await?;
+        let mut response = self
+            .identity_headers(self.http.get(&self.models_url), &headers)
+            .query(&[("client_version", &self.cli_version)])
+            .header("Accept", "application/json")
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            anyhow::ensure!(
+                body.len() + chunk.len() <= 4 * 1024 * 1024,
+                "model catalog too large"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        let catalog: Catalog = serde_json::from_slice(&body)?;
+        Ok(catalog
+            .models
+            .into_iter()
+            .filter(|m| m.visibility == "list" && !m.slug.is_empty())
+            .map(|mut m| {
+                m.details.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "display_name"
+                            | "description"
+                            | "context_window"
+                            | "max_context_window"
+                            | "auto_compact_token_limit"
+                            | "input_modalities"
+                            | "default_reasoning_level"
+                            | "supported_reasoning_levels"
+                            | "default_reasoning_summary"
+                            | "supports_reasoning_summary_parameter"
+                            | "supports_reasoning_summaries"
+                            | "support_verbosity"
+                            | "default_verbosity"
+                            | "supports_image_detail_original"
+                            | "supports_search_tool"
+                            | "web_search_tool_type"
+                            | "apply_patch_tool_type"
+                            | "shell_type"
+                            | "experimental_supported_tools"
+                            | "supported_in_api"
+                            | "service_tiers"
+                            | "additional_speed_tiers"
+                            | "default_service_tier"
+                            | "priority"
+                    )
+                });
+                (m.slug, m.details)
+            })
+            .collect())
     }
 
     /// Run the quota poller until the process exits: every interval, re-check
@@ -1578,8 +1721,63 @@ mod tests {
             .unwrap()
     }
 
-    /// Build an `Upstream` with `n` fake accounts (distinct `chatgpt_account_id`
-    /// claims, labelled "account-0".."account-{n-1}") pointed at `base_url`.
+    #[tokio::test]
+    async fn catalog_refresh_keeps_last_good_and_routes_to_reporting_account() {
+        use axum::{
+            extract::Query,
+            http::HeaderMap,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::{collections::HashMap, sync::atomic::AtomicBool};
+        let fail = Arc::new(AtomicBool::new(false));
+        let flag = fail.clone();
+        let app = Router::new().route("/codex/models", get(move |headers: HeaderMap, Query(query): Query<HashMap<String, String>>| {
+            let flag = flag.clone();
+            async move {
+                assert!(query.contains_key("client_version"));
+                let model = if headers["chatgpt-account-id"] == "acct-0" { "model-a" } else { "model-b" };
+                if flag.load(Ordering::Relaxed) {
+                    return (axum::http::StatusCode::BAD_GATEWAY, Json(serde_json::json!({})));
+                }
+                (axum::http::StatusCode::OK, Json(serde_json::json!({"models": [{"slug": model, "visibility": "list", "context_window": 128000, "base_instructions": "do not expose"}, {"slug": "hidden", "visibility": "hide"}]})))
+            }
+        })).route("/codex/responses", post(|| async { "ok" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let upstream = test_pool(&url, 2).await;
+        assert_eq!(upstream.catalog_models(), None);
+        upstream.refresh_models().await;
+        assert_eq!(
+            upstream
+                .catalog_models()
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["model-a", "model-b"]
+        );
+        fail.store(true, Ordering::Relaxed);
+        upstream.refresh_models().await;
+        assert!(upstream.catalog_models().unwrap().contains("model-b"));
+        let details = upstream.model_details();
+        assert_eq!(details.len(), 2);
+        assert_eq!(details[0].0.as_ref(), "account-0");
+        assert_eq!(details[0].1["model-a"]["context_window"], 128000);
+        assert!(details[0].1["model-a"].get("base_instructions").is_none());
+        let response = upstream
+            .forward_responses(
+                bytes::Bytes::from_static(br#"{"model":"model-b"}"#),
+                &HeaderMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.account, upstream.snapshot().entries[1].label);
+        task.abort();
+    }
+
+    /// Build a pool with distinct fake accounts pointed at `base_url`.
     async fn test_pool(base_url: &str, n: usize) -> Upstream {
         test_pool_with_cooldown(base_url, n, 30).await
     }

@@ -1,4 +1,5 @@
 mod accounts;
+mod device;
 mod login;
 pub(crate) use accounts::account_pool;
 
@@ -53,6 +54,7 @@ pub struct Admin {
     legacy: Vec<ClientKey>,
     settings: Mutex<Settings>,
     login: login::Login,
+    device: device::Device,
 }
 
 impl Admin {
@@ -65,6 +67,7 @@ impl Admin {
         secure_cookie: bool,
     ) -> anyhow::Result<Arc<Self>> {
         let login = login::Login::new(email, password, secure_cookie)?;
+        let device = device::Device::new(&config.upstream, secure_cookie)?;
         let dir = config.primary_data_dir();
         let settings: Settings = match std::fs::read(dir.join("proxy-admin.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -80,6 +83,7 @@ impl Admin {
             legacy: config.client_auth.keys.clone(),
             settings: Mutex::new(settings),
             login,
+            device,
         }))
     }
 
@@ -122,6 +126,11 @@ fn random_hex<const N: usize>() -> anyhow::Result<String> {
 pub fn router(admin: Arc<Admin>) -> Router {
     let api = Router::new()
         .route("/api/state", get(state))
+        .route("/api/device-login", post(device::start))
+        .route(
+            "/api/device-login/:id",
+            post(device::poll).delete(device::cancel),
+        )
         .route(
             "/api/accounts",
             post(import)
@@ -208,8 +217,12 @@ async fn state(State(admin): State<Arc<Admin>>) -> Json<Value> {
         json!({"id": id, "name": key.name, "managed": true, "pool_only": key.pool_only})
     }).collect();
     keys.extend(admin.legacy.iter().map(|key| json!({"name": key.name.as_deref().unwrap_or("Configured key"), "managed": false, "pool_only": key.pool_only})));
+    let model_catalogs: Vec<_> = admin.upstream.model_details().into_iter().map(|(id, models)| {
+        let account = settings.names.get(id.as_ref()).map(String::as_str).unwrap_or(&id);
+        json!({"account": account, "models": models})
+    }).collect();
     Json(
-        json!({"accounts": accounts, "keys": keys, "poll_interval": admin.config.quota_check_interval_secs}),
+        json!({"accounts": accounts, "keys": keys, "poll_interval": admin.config.quota_check_interval_secs, "model_catalogs": model_catalogs}),
     )
 }
 
@@ -450,6 +463,12 @@ mod tests {
         .await
         .unwrap();
         let app = router(admin);
+        assert_eq!(
+            call(app.clone(), "POST", "/api/device-login", None, Value::Null)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
         let session = signed_in(app.clone()).await;
         assert_eq!(
             call(app.clone(), "GET", "/api/state", None, Value::Null)

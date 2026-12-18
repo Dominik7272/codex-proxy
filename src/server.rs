@@ -361,10 +361,21 @@ fn downgrade_eligible(
     }
 }
 
-/// Every model id this proxy accepts: the advertised list plus
-/// `[models] extra`.
-fn is_known_model(config: &Config, model: &str) -> bool {
-    SUPPORTED_MODELS.contains(&model) || config.models.extra.iter().any(|m| m == model)
+/// Upstream catalog plus aliases with available targets, or startup defaults.
+fn advertised_models(state: &AppState) -> Vec<String> {
+    let Some(mut models) = state.upstream.catalog_models() else {
+        return SUPPORTED_MODELS.iter().map(|id| (*id).into()).collect();
+    };
+    let aliases: Vec<_> = state
+        .config
+        .defaults
+        .model_aliases
+        .iter()
+        .filter(|(_, target)| models.contains(*target))
+        .map(|(alias, _)| alias.clone())
+        .collect();
+    models.extend(aliases);
+    models.into_iter().collect()
 }
 
 /// `Some(response)` when `[models] reject_unknown` refuses `model` — a 400 in
@@ -373,7 +384,12 @@ fn is_known_model(config: &Config, model: &str) -> bool {
 /// itself. Counted and logged: a client sending a dead model id is exactly
 /// what used to end up billed on the paid fallback.
 fn reject_unknown_model(state: &AppState, ctx: &AccessCtx, model: &str) -> Option<Response> {
-    if !state.config.models.reject_unknown || is_known_model(&state.config, model) {
+    if !state.config.models.reject_unknown || state.config.models.extra.iter().any(|id| id == model)
+    {
+        return None;
+    }
+    let mut available = advertised_models(state);
+    if available.iter().any(|id| id == model) {
         return None;
     }
     state.metrics.record_rejected(&ctx.client, "unknown_model");
@@ -383,8 +399,7 @@ fn reject_unknown_model(state: &AppState, ctx: &AccessCtx, model: &str) -> Optio
         model = %observe::truncate(model),
         "unknown model rejected"
     );
-    let mut available: Vec<&str> = SUPPORTED_MODELS.to_vec();
-    available.extend(state.config.models.extra.iter().map(String::as_str));
+    available.extend(state.config.models.extra.iter().cloned());
     Some(
         (
             StatusCode::BAD_REQUEST,
@@ -413,7 +428,8 @@ pub fn router_with_admin(state: AppState, admin: Option<Arc<crate::admin::Admin>
     // Lift Axum's 2 MB default body cap to the configured limit so large
     // contexts / base64 images aren't 413'd before we can proxy them.
     let body_limit = state.config.server.max_body_bytes;
-    let auth_layer = middleware::from_fn_with_state((state.config.clone(), admin), require_client_auth);
+    let auth_layer =
+        middleware::from_fn_with_state((state.config.clone(), admin), require_client_auth);
 
     Router::new()
         .route("/health", get(health))
@@ -476,8 +492,10 @@ async fn require_client_auth(
     let (client, pool_only) = match check_client_auth(&config, &headers) {
         Ok(v) => v,
         Err(e) => {
-            let key = headers.get(axum::http::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+            let key = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "));
             match (admin, key) {
                 (Some(admin), Some(key)) => admin.key_match(key.trim()).await.ok_or(e)?,
                 _ => return Err(e),
@@ -563,9 +581,12 @@ fn metric_model_label(model: &str) -> &str {
     }
 }
 
-/// Static models list so OpenAI-style clients can populate a picker.
-async fn models() -> impl IntoResponse {
-    let data: Vec<serde_json::Value> = SUPPORTED_MODELS.iter().map(|id| model_object(id)).collect();
+/// Refreshed models list so OpenAI-style clients can populate a picker.
+async fn models(State(state): State<AppState>) -> impl IntoResponse {
+    let data: Vec<serde_json::Value> = advertised_models(&state)
+        .iter()
+        .map(|id| model_object(id))
+        .collect();
     Json(json!({ "object": "list", "data": data }))
 }
 
@@ -575,8 +596,8 @@ async fn models() -> impl IntoResponse {
 /// (`gpt-5.2-codex`), which the ChatGPT-account upstream then rejects. Return
 /// the same object as the list endpoint for known ids, else a 404 with the
 /// canonical `model_not_found` error shape.
-async fn model_by_id(Path(model): Path<String>) -> Response {
-    if SUPPORTED_MODELS.contains(&model.as_str()) {
+async fn model_by_id(State(state): State<AppState>, Path(model): Path<String>) -> Response {
+    if advertised_models(&state).contains(&model) {
         return Json(model_object(&model)).into_response();
     }
 

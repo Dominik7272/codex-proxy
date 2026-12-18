@@ -29,6 +29,7 @@ pub(crate) fn account_pool(config: &Config) -> anyhow::Result<Vec<(PathBuf, Stri
 #[serde(untagged)]
 enum Row {
     Existing(String),
+    Connected { name: String, connection: String },
     New(Import),
 }
 
@@ -40,6 +41,7 @@ pub(super) struct Edit {
 
 pub(super) async fn save(
     State(admin): State<Arc<Admin>>,
+    headers: axum::http::HeaderMap,
     Json(edit): Json<Edit>,
 ) -> Result<StatusCode, ApiError> {
     let mut settings = admin.settings.lock().await;
@@ -59,8 +61,23 @@ pub(super) async fn save(
     updated.order.clear();
     let mut imports = Vec::new();
     let mut identities = HashSet::new();
+    let owner = login::from_cookie(&headers)
+        .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "Sign in to continue"))?;
+    let mut connections = Vec::new();
     for row in edit.accounts {
+        let row = match row {
+            Row::Connected { name, connection } => {
+                let auth = admin.device.credentials(owner, &connection).await?;
+                connections.push(connection);
+                Row::New(Import {
+                    name,
+                    auth: serde_json::to_value(auth).map_err(|e| internal(e.into()))?,
+                })
+            }
+            row => row,
+        };
         match row {
+            Row::Connected { .. } => unreachable!(),
             Row::Existing(id) => {
                 if !current.contains(&id) || updated.order.contains(&id) {
                     return Err(bad("Invalid or duplicated account"));
@@ -113,6 +130,9 @@ pub(super) async fn save(
         Ok(managers) => {
             admin.upstream.replace_order(&updated.order, managers);
             *settings = updated;
+            for id in connections {
+                admin.device.discard(owner, &id);
+            }
             Ok(StatusCode::NO_CONTENT)
         }
         Err(err) => {

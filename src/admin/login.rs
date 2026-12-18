@@ -112,7 +112,7 @@ fn throttled() -> ApiError {
 fn unauthorized() -> ApiError {
     error(StatusCode::UNAUTHORIZED, "Sign in to continue")
 }
-fn from_cookie(headers: &HeaderMap) -> Option<[u8; 32]> {
+pub(super) fn from_cookie(headers: &HeaderMap) -> Option<[u8; 32]> {
     let mut matching = headers
         .get_all(header::COOKIE)
         .iter()
@@ -215,6 +215,7 @@ pub(super) async fn sign_out(
     }
     if let Some(id) = from_cookie(&headers) {
         admin.login.sessions.lock().unwrap().remove(&id);
+        admin.device.discard_owner(id);
     }
     Ok((
         StatusCode::NO_CONTENT,

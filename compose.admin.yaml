@@ -1,0 +1,9 @@
+# Combine with the base Compose file for the codex-proxy service.
+services:
+  codex-proxy:
+    environment:
+      CODEXPROXY_ADMIN_EMAIL: "${CODEXPROXY_ADMIN_EMAIL:?Set the admin email}"
+      CODEXPROXY_ADMIN_PASSWORD: "${CODEXPROXY_ADMIN_PASSWORD:?Set the admin password}"
+      CODEXPROXY_ADMIN_ADDR: "0.0.0.0:9999"
+    ports:
+      - "${CODEXPROXY_ADMIN_BIND_IP:-127.0.0.1}:9999:9999"

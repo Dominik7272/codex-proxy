@@ -33,6 +33,31 @@ use crate::metrics::Metrics;
 use crate::server::AppState;
 use crate::upstream::Upstream;
 
+fn admin_credentials() -> anyhow::Result<Option<(String, String)>> {
+    let email = std::env::var_os("CODEXPROXY_ADMIN_EMAIL");
+    let password = std::env::var_os("CODEXPROXY_ADMIN_PASSWORD");
+    let file = std::env::var_os("CODEXPROXY_ADMIN_PASSWORD_FILE");
+    if email.is_none() && password.is_none() && file.is_none()
+        && std::env::var_os("CODEXPROXY_ADMIN_TOKEN").is_none()
+    {
+        return Ok(None);
+    }
+    let email = email
+        .context("set CODEXPROXY_ADMIN_EMAIL to enable the admin UI")?
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("invalid admin email encoding"))?;
+    let password = match (password, file) {
+        (Some(value), None) => value.into_string()
+            .map_err(|_| anyhow::anyhow!("invalid admin password encoding"))?,
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .context("reading admin password file")?
+            .trim_end_matches(['\r', '\n'])
+            .to_owned(),
+        _ => anyhow::bail!("set exactly one of CODEXPROXY_ADMIN_PASSWORD and CODEXPROXY_ADMIN_PASSWORD_FILE"),
+    };
+    Ok(Some((email, password)))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config_path = std::env::var("CODEXPROXY_CONFIG").unwrap_or_else(|_| "config.toml".into());
@@ -69,15 +94,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let http = http_builder.build().context("building HTTP client")?;
-    let admin_credentials = match (std::env::var_os("CODEXPROXY_ADMIN_EMAIL"), std::env::var_os("CODEXPROXY_ADMIN_PASSWORD_FILE")) {
-        (Some(email), Some(path)) => {
-            let email = email.into_string().map_err(|_| anyhow::anyhow!("invalid admin email encoding"))?;
-            let password = std::fs::read_to_string(path).context("reading admin password file")?;
-            Some((email, password))
-        }
-        (None, None) if std::env::var_os("CODEXPROXY_ADMIN_TOKEN").is_none() => None,
-        _ => anyhow::bail!("configure both CODEXPROXY_ADMIN_EMAIL and CODEXPROXY_ADMIN_PASSWORD_FILE to enable the admin UI"),
-    };
+    let admin_credentials = admin_credentials()?;
 
     // Cloud-deploy convenience: write auth.json from a secret if it's missing.
     // Only ever applies to `upstream.data_dir` itself — additional pool
@@ -110,7 +127,7 @@ async fn main() -> anyhow::Result<()> {
     let admin = if let Some((email, password)) = admin_credentials {
         let insecure_http = std::env::var("CODEXPROXY_ADMIN_ALLOW_HTTP").as_deref() == Ok("1");
         let admin = admin::Admin::load(&config, upstream.clone(), http.clone(), &email,
-            password.trim_end_matches(['\r', '\n']), !insecure_http).await?;
+            &password, !insecure_http).await?;
         let addr = std::env::var("CODEXPROXY_ADMIN_ADDR").unwrap_or_else(|_| "127.0.0.1:9999".into());
         let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding admin listener {addr}"))?;
         tracing::info!("admin UI listening on http://{addr}");
@@ -131,6 +148,7 @@ async fn main() -> anyhow::Result<()> {
         );
         tokio::spawn(upstream.clone().quota_poll_loop());
     }
+    tokio::spawn(upstream.clone().model_poll_loop());
     let fallback = Arc::new(
         FallbackChain::new(http.clone(), &config.fallback)
             .context("configuring fallback providers")?,
