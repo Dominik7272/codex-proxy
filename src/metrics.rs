@@ -4,6 +4,20 @@
 //! `/v1/chat/completions`/`/v1/responses`).
 
 use std::sync::Mutex;
+use std::io::{BufRead, Write};
+use std::path::Path;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type")]
+enum Event {
+    SeedCounter { name: String, labels: Vec<String>, value: u64 },
+    SeedHistogram { labels: Vec<String>, count: u64, sum: f64, buckets: Vec<(f64, u64)> },
+    Request { endpoint: String, client: String, account: String, model: String, status: u16, usage: Option<TokenUsage>, duration_secs: f64 },
+    Failover { client: String, model: String, reason: String, fallback: String },
+    Downgrade { client: String, from: String, to: String, served: bool },
+    Rejected { client: String, reason: String },
+}
 
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
@@ -18,7 +32,7 @@ use crate::upstream::{AccountStatus, ACCOUNT_STATES};
 /// `cache_write` is input a provider wrote to its prompt cache — OpenRouter
 /// bills it at a premium for GPT-5.6 and later, so a prompt that is written
 /// every turn and never read back costs MORE than no caching at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub prompt: i64,
     pub completion: i64,
@@ -58,6 +72,8 @@ pub struct Metrics {
     failovers_total: IntCounterVec,
     model_downgrades_total: IntCounterVec,
     rejected_requests_total: IntCounterVec,
+    journal: Option<Mutex<std::fs::File>>,
+    histogram_seed: Mutex<Vec<(Vec<String>, u64, f64, Vec<(f64, u64)>)>>,
 }
 
 impl Metrics {
@@ -138,12 +154,77 @@ impl Metrics {
             failovers_total,
             model_downgrades_total,
             rejected_requests_total,
+            journal: None,
+            histogram_seed: Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn persistent(path: &Path) -> anyhow::Result<Self> {
+        let mut metrics = Self::new()?;
+        if path.exists() {
+            let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+            let mut offset = 0u64;
+            let mut index = 0;
+            loop {
+                let mut line = Vec::new();
+                let len = reader.read_until(b'\n', &mut line)?;
+                if len == 0 { break; }
+                if line.last() != Some(&b'\n') {
+                    std::fs::OpenOptions::new().write(true).open(path)?.set_len(offset)?;
+                    tracing::warn!("discarded incomplete final metrics journal entry");
+                    break;
+                }
+                index += 1;
+                let event: Event = serde_json::from_slice(&line).map_err(|e| anyhow::anyhow!("invalid metrics journal line {}: {}", index, e))?;
+                metrics.apply(event);
+                offset += len as u64;
+            }
+        }
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        metrics.journal = Some(Mutex::new(file));
+        Ok(metrics)
+    }
+
+    fn persist(&self, event: &Event) {
+        if let Some(journal) = &self.journal {
+            let result = (|| -> anyhow::Result<()> {
+                let mut file = journal.lock().unwrap();
+                let mut line = serde_json::to_vec(event)?;
+                line.push(b'\n');
+                file.write_all(&line)?;
+                file.sync_data()?;
+                Ok(())
+            })();
+            if let Err(e) = result { tracing::error!(error = %e, "failed to persist metrics event"); }
+        }
+    }
+
+    fn apply(&self, event: Event) {
+        match event {
+            Event::SeedCounter { name, labels, value } => {
+                let vec = match name.as_str() {
+                    "codexproxy_requests_total" => &self.requests_total,
+                    "codexproxy_tokens_total" => &self.tokens_total,
+                    "codexproxy_failovers_total" => &self.failovers_total,
+                    "codexproxy_model_downgrades_total" => &self.model_downgrades_total,
+                    "codexproxy_rejected_requests_total" => &self.rejected_requests_total,
+                    _ => { tracing::warn!(%name, "unknown seed counter"); return; }
+                };
+                let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                vec.with_label_values(&refs).inc_by(value);
+            }
+            Event::SeedHistogram { labels, count, sum, buckets } => self.histogram_seed.lock().unwrap().push((labels, count, sum, buckets)),
+            Event::Request { endpoint, client, account, model, status, usage, duration_secs } => self.record(RequestOutcome { endpoint: &endpoint, client: &client, account: &account, model: &model, status, usage, duration_secs }),
+            Event::Failover { client, model, reason, fallback } => self.record_failover(&client, &model, &reason, &fallback),
+            Event::Downgrade { client, from, to, served } => self.record_downgrade(&client, &from, &to, served),
+            Event::Rejected { client, reason } => self.record_rejected(&client, &reason),
+        }
     }
 
     /// Record one completed request. Called once from
     /// `CompletionLog::emit`, mirroring exactly what that call already logs.
     pub fn record(&self, outcome: RequestOutcome) {
+        self.persist(&Event::Request { endpoint: outcome.endpoint.into(), client: outcome.client.into(), account: outcome.account.into(), model: outcome.model.into(), status: outcome.status, usage: outcome.usage, duration_secs: outcome.duration_secs });
         let status = outcome.status.to_string();
         self.requests_total
             .with_label_values(&[
@@ -183,6 +264,7 @@ impl Metrics {
 
     /// One pool -> paid-fallback switch. Called next to `log_failover`.
     pub fn record_failover(&self, client: &str, model: &str, reason: &str, fallback: &str) {
+        self.persist(&Event::Failover { client: client.into(), model: model.into(), reason: reason.into(), fallback: fallback.into() });
         self.failovers_total
             .with_label_values(&[client, model, reason, fallback])
             .inc();
@@ -191,6 +273,7 @@ impl Metrics {
     /// One in-pool model downgrade attempt; `served` = the lower model
     /// answered, so no paid fallback was needed for this request.
     pub fn record_downgrade(&self, client: &str, from: &str, to: &str, served: bool) {
+        self.persist(&Event::Downgrade { client: client.into(), from: from.into(), to: to.into(), served });
         let outcome = if served { "served" } else { "failed" };
         self.model_downgrades_total
             .with_label_values(&[client, from, to, outcome])
@@ -200,6 +283,7 @@ impl Metrics {
     /// One request refused rather than paid for; `reason` is
     /// `unknown_model` or `pool_bad_request`.
     pub fn record_rejected(&self, client: &str, reason: &str) {
+        self.persist(&Event::Rejected { client: client.into(), reason: reason.into() });
         self.rejected_requests_total
             .with_label_values(&[client, reason])
             .inc();
@@ -221,7 +305,45 @@ impl Metrics {
     /// the `/metrics` handler: `(Content-Type, body)`.
     pub fn encode(&self) -> (String, Vec<u8>) {
         let encoder = TextEncoder::new();
-        let metric_families = self.registry.gather();
+        let mut metric_families = self.registry.gather();
+        let seeds = self.histogram_seed.lock().unwrap();
+        if !seeds.is_empty() {
+            let name = "codexproxy_request_duration_seconds";
+            if !metric_families.iter().any(|f| f.get_name() == name) {
+                let mut f = MetricFamily::default();
+                f.set_name(name.into());
+                f.set_help("Request duration in seconds, start to completion (or client disconnect)".into());
+                f.set_field_type(prometheus::proto::MetricType::HISTOGRAM);
+                metric_families.push(f);
+            }
+            let family = metric_families.iter_mut().find(|f| f.get_name() == name).unwrap();
+            for (labels, count, sum, buckets) in seeds.iter() {
+                let names = ["endpoint", "client", "account", "model"];
+                if labels.len() != names.len() { continue; }
+                let found = family.get_metric().iter().position(|m| names.iter().zip(labels).all(|(n,v)| m.get_label().iter().any(|l| l.get_name() == *n && l.get_value() == v)));
+                let mut m = found.map(|i| family.get_metric()[i].clone()).unwrap_or_default();
+                if found.is_none() {
+                    let mut pairs: Vec<_> = names.iter().zip(labels).map(|(n,v)| { let mut p = prometheus::proto::LabelPair::default(); p.set_name((*n).into()); p.set_value(v.clone()); p }).collect();
+                    pairs.sort_by(|a,b| a.get_name().cmp(b.get_name()));
+                    m.set_label(pairs);
+                }
+                let h = m.get_histogram();
+                let mut combined = h.clone();
+                combined.set_sample_count(h.get_sample_count() + count);
+                combined.set_sample_sum(h.get_sample_sum() + sum);
+                let mut result = Vec::new();
+                for (bound, amount) in buckets {
+                    let old = h.get_bucket().iter().find(|b| b.get_upper_bound() == *bound).map(|b| b.get_cumulative_count()).unwrap_or(0);
+                    let mut b = prometheus::proto::Bucket::default();
+                    b.set_upper_bound(*bound);
+                    b.set_cumulative_count(old + amount);
+                    result.push(b);
+                }
+                combined.set_bucket(result);
+                m.set_histogram(combined);
+                if let Some(i) = found { family.mut_metric()[i] = m; } else { family.mut_metric().push(m); }
+            }
+        }
         let mut buffer = Vec::new();
         encoder
             .encode(&metric_families, &mut buffer)
@@ -355,6 +477,50 @@ mod tests {
             .into_iter()
             .find(|f| f.get_name() == name)
             .unwrap_or_else(|| panic!("metric family {name} not registered"))
+    }
+
+    #[test]
+    fn seeded_histogram_and_new_observations_are_combined() {
+        let path = std::env::temp_dir().join(format!("codex-hist-seed-{}", std::process::id()));
+        let bounds = [0.1,0.5,1.0,2.5,5.0,10.0,30.0,60.0,120.0,300.0];
+        let event = Event::SeedHistogram { labels: vec!["/v1/responses".into(),"alice".into(),"data".into(),"model".into()], count: 2, sum: 3.0, buckets: bounds.iter().map(|v|(*v, if *v >= 2.5 {2} else {0})).collect() };
+        std::fs::write(&path, format!("{}\n", serde_json::to_string(&event).unwrap())).unwrap();
+        let m = Metrics::persistent(&path).unwrap();
+        m.record(RequestOutcome { endpoint: "/v1/responses", client: "alice", account: "data", model: "model", status: 200, usage: None, duration_secs: 1.0 });
+        let text = String::from_utf8(m.encode().1).unwrap();
+        assert!(text.contains("} 4\n"), "sum missing: {text}");
+        assert!(text.contains("} 3\n"), "count missing: {text}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn seeded_counter_is_restored_before_new_requests() {
+        let path = std::env::temp_dir().join(format!("codex-metrics-seed-{}", std::process::id()));
+        let event = Event::SeedCounter { name: "codexproxy_tokens_total".into(), labels: vec!["alice".into(),"data".into(),"model".into(),"prompt".into()], value: 123 };
+        std::fs::write(&path, format!("{}\n", serde_json::to_string(&event).unwrap())).unwrap();
+        let text = String::from_utf8(Metrics::persistent(&path).unwrap().encode().1).unwrap();
+        assert!(text.contains(r#"codexproxy_tokens_total{account="data",client="alice",kind="prompt",model="model"} 123"#), "{text}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ignores_incomplete_final_journal_entry_after_crash() {
+        let path = std::env::temp_dir().join(format!("codex-metrics-partial-{}", std::process::id()));
+        std::fs::write(&path, b"{\"type\":\"Request\"").unwrap();
+        assert!(Metrics::persistent(&path).is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn completed_request_survives_reopening_metrics() {
+        let path = std::env::temp_dir().join(format!("codex-metrics-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let m = Metrics::persistent(&path).unwrap();
+        m.record(RequestOutcome { endpoint: "/v1/responses", client: "alice", account: "data", model: "test", status: 200, usage: Some(TokenUsage::new(123, 45)), duration_secs: 2.5 });
+        let before = m.encode().1;
+        drop(m);
+        let restored = Metrics::persistent(&path).unwrap();
+        assert_eq!(before, restored.encode().1);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

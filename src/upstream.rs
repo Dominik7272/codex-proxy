@@ -945,6 +945,18 @@ impl Upstream {
             Endpoint::Compact => (&self.compact_url, "application/json"),
             Endpoint::Search => (&self.search_url, "application/json"),
         };
+        // Codex/ChatGPT uses `session-id` for upstream prompt-cache affinity.
+        // Generic Responses clients such as OpenCode may only send the body key.
+        // Preserve native clients' headers and leave the JSON body unchanged.
+        let synthesized_session_id = if endpoint == Endpoint::Responses
+            && !client_headers.contains_key("session-id")
+        {
+            serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("prompt_cache_key")?.as_str().map(str::to_owned))
+        } else {
+            None
+        };
         let mut req = self
             .identity_headers(self.http.post(url), auth)
             .header("Content-Type", "application/json")
@@ -955,6 +967,12 @@ impl Upstream {
             if let Some(value) = client_headers.get(*name) {
                 req = req.header(*name, value.clone());
             }
+        }
+        if let Some(value) = synthesized_session_id
+            .as_deref()
+            .and_then(|key| reqwest::header::HeaderValue::from_str(key).ok())
+        {
+            req = req.header("session-id", value);
         }
         // `x-codex-turn-state` is a sticky-routing token tied to whichever
         // account issued it (see the const's docs) — only safe to replay

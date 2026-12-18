@@ -111,7 +111,10 @@ async fn main() -> anyhow::Result<()> {
     let embeddings = EmbeddingsUpstream::from_config(&config, http)
         .context("configuring [embeddings]")?
         .map(Arc::new);
-    let metrics = Arc::new(Metrics::new().context("registering Prometheus metrics")?);
+    let metrics = Arc::new(match std::env::var_os("CODEXPROXY_METRICS_JOURNAL") {
+        Some(path) => Metrics::persistent(std::path::Path::new(&path)).context("loading persistent Prometheus metrics")?,
+        None => Metrics::new().context("registering Prometheus metrics")?,
+    });
     {
         let upstream = upstream.clone();
         metrics
