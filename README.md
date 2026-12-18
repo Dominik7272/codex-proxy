@@ -58,6 +58,36 @@ and on `v*` tags). Pin a digest for anything you care about.
 
 The model catalog refreshes on startup and every 10 minutes for each connected Codex account. `/v1/models` combines the reported models and aliases with available targets. Requests for reported models go only to accounts that list them. If a refresh fails, the proxy keeps that account's last successful catalog in memory; the built-in list is used until the first successful refresh.
 
+## Docker Compose
+
+No source checkout or build needed; Compose pulls the published GHCR image.
+
+```yaml
+services:
+  codex-proxy:
+    image: ghcr.io/Dominik7272/codex-proxy:latest
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:9999:9999"
+    volumes:
+      - codex_data:/data
+    environment:
+      CODEXPROXY_DATA_DIR: /data
+      CODEXPROXY_METRICS_HOST: 0.0.0.0
+      CODEXPROXY_ADMIN_EMAIL: "${CODEXPROXY_ADMIN_EMAIL:?Set the admin email}"
+      CODEXPROXY_ADMIN_PASSWORD: "${CODEXPROXY_ADMIN_PASSWORD:?Set the admin password}"
+      CODEXPROXY_ADMIN_ADDR: "0.0.0.0:9999"
+    mem_limit: 256m
+volumes:
+  codex_data:
+```
+
+Put the credentials in a `.env` file next to the compose file, run `docker compose up -d`, and check `curl localhost:8787/health`. The admin UI listens on port 9999, bound to loopback. Add accounts under **Edit accounts**; device sign-in needs the UI served over HTTPS (tunnel or reverse proxy), otherwise import an `auth.json`. The `codex_data` volume holds all state (credentials, admin config, metrics). Never run two instances against the same volume.
+
+`compose.admin.yaml` exists for adding the admin listener to an existing base stack or Portainer deployment.
+
 ## Admin UI
 
 Set `CODEXPROXY_ADMIN_EMAIL` and `CODEXPROXY_ADMIN_PASSWORD` to enable the admin listener. With Docker Compose, merge `compose.admin.yaml` into the base stack and supply both variables through the shell, a local `.env` file, or Portainer's stack environment. Alternatively, set `CODEXPROXY_ADMIN_PASSWORD_FILE` instead of `CODEXPROXY_ADMIN_PASSWORD` and mount the file read-only. Keep credentials out of Git and use at least 12 characters. The proxy derives a salted PBKDF2-SHA256 verifier at startup. Sign-in sets an HttpOnly, SameSite=Strict, Secure cookie for an eight-hour session. Sign-out and proxy restarts invalidate sessions. The previous `CODEXPROXY_ADMIN_TOKEN` no longer grants access.
