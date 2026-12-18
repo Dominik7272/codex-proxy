@@ -31,7 +31,7 @@ docker run -d --name codex-proxy -p 8787:8787 \
   -e CODEXPROXY_DATA_DIR=/data \
   -e CODEXPROXY_API_KEYS="$KEY" \
   -e CODEXPROXY_AUTH_JSON="$(cat ~/.codex/auth.json)" \
-  ghcr.io/thezillo/codex-proxy:latest
+  ghcr.io/Dominik7272/codex-proxy:latest
 ```
 
 Then send requests to `http://localhost:8787/v1` with that value as the bearer
@@ -113,7 +113,7 @@ docker run -d --name codex-proxy \
   -e CODEXPROXY_DATA_DIR=/data \
   -e CODEXPROXY_METRICS_HOST=0.0.0.0 \
   -e CODEXPROXY_AUTH_JSON="$(cat ~/.codex/auth.json)" \
-  ghcr.io/thezillo/codex-proxy:latest
+  ghcr.io/Dominik7272/codex-proxy:latest
 ```
 
 `GET /health` is unauthenticated and returns 200 whenever the proxy is up —
