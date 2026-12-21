@@ -428,6 +428,8 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("codex-admin-test-{}", random_hex::<12>().unwrap()));
         let mut config = Config::default();
+        crate::prepare_dashboard_client_auth(&mut config).unwrap();
+        assert!(config.client_auth.keys.is_empty());
         config.upstream.data_dir = dir.to_string_lossy().into_owned();
         let http = reqwest::Client::new();
         let upstream = Arc::new(Upstream::new(&config.upstream, http.clone(), vec![]));
@@ -455,7 +457,27 @@ mod tests {
         assert_eq!(call(app.clone(), "GET", "/api/state", None, Value::Null).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(call(app.clone(), "GET", "/api/state", Some(&token), Value::Null).await.0, StatusCode::OK);
         assert_eq!(call(app.clone(), "POST", "/v1/chat/completions", Some(&token), Value::Null).await.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(call(app, "GET", "/metrics", None, Value::Null).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(app.clone(), "GET", "/metrics", None, Value::Null).await.0, StatusCode::NOT_FOUND);
+
+        let status = |key: &str| {
+            let request = Request::post("/v1/chat/completions")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{"))
+                .unwrap();
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        assert_eq!(status(crate::config::DEFAULT_CLIENT_KEY).await, StatusCode::UNAUTHORIZED);
+        let (created, key) = call(app.clone(), "POST", "/api/keys", Some(&token), json!({"name":"First key"})).await;
+        assert_eq!(created, StatusCode::CREATED);
+        let secret = key["secret"].as_str().unwrap();
+        // A 400 from the invalid JSON shows the request passed authentication.
+        assert_eq!(status(secret).await, StatusCode::BAD_REQUEST);
+        let path = format!("/api/keys/{}", key["id"].as_str().unwrap());
+        assert_eq!(call(app.clone(), "DELETE", &path, Some(&token), Value::Null).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(status(secret).await, StatusCode::UNAUTHORIZED);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

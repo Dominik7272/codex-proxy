@@ -1166,7 +1166,7 @@ fn key_matches<'a>(keys: &'a [ClientKey], presented: &str) -> Option<&'a ClientK
 /// Whether `presented` satisfies a configured secret, which is either a raw
 /// key (direct constant-time compare) or a `sha256:<hex>` digest (hash
 /// `presented` and compare digests) — see `ClientKey::key`.
-fn key_secret_matches(secret: &str, presented: &str) -> bool {
+pub(crate) fn key_secret_matches(secret: &str, presented: &str) -> bool {
     match secret.strip_prefix("sha256:") {
         Some(hex_digest) => {
             let Some(expected) = decode_hex(hex_digest) else {

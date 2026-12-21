@@ -75,7 +75,6 @@ services:
     environment:
       CODEXPROXY_DATA_DIR: /data
       CODEXPROXY_METRICS_HOST: 0.0.0.0
-      CODEXPROXY_API_KEYS: "${CODEXPROXY_API_KEYS:?Set a strong client API key}"
       CODEXPROXY_ADMIN_EMAIL: "${CODEXPROXY_ADMIN_EMAIL:?Set the admin email}"
       CODEXPROXY_ADMIN_PASSWORD: "${CODEXPROXY_ADMIN_PASSWORD:?Set the admin password}"
       CODEXPROXY_ADMIN_ADDR: "shared"
@@ -84,9 +83,9 @@ volumes:
   codex_data:
 ```
 
-1. Save the example as `compose.yaml`. Set `CODEXPROXY_API_KEYS`, `CODEXPROXY_ADMIN_EMAIL`, and `CODEXPROXY_ADMIN_PASSWORD` in a `.env` file next to it. Keep that file out of Git.
+1. Save the example as `compose.yaml`. Set `CODEXPROXY_ADMIN_EMAIL` and `CODEXPROXY_ADMIN_PASSWORD` in a `.env` file next to it. Keep that file out of Git.
 2. Run `docker compose pull` and `docker compose up -d`. Check that it started with `curl http://127.0.0.1:8787/health`.
-3. Point your HTTPS reverse proxy or tunnel at `http://127.0.0.1:8787`. Open `https://your-domain/` for the dashboard and add an account under **Edit accounts**. Set your client's API base URL to `https://your-domain/v1` and use the client API key, not the dashboard password.
+3. Point your HTTPS reverse proxy or tunnel at `http://127.0.0.1:8787`. Sign in at `https://your-domain/`, add an account under **Edit accounts**, then select **Create key** under **API keys**. Set your client's API base URL to `https://your-domain/v1` and use the key you just created, not the dashboard password. You can still preconfigure keys with `CODEXPROXY_API_KEYS` if you prefer.
 
 **Switching from port 9999?** Set `CODEXPROXY_ADMIN_ADDR=shared`, remove the Docker mapping for port 9999, and point your dashboard's tunnel or reverse proxy at port 8787. If you use `compose.admin.yaml` as an override, stop loading it and move the admin email and password into your main Compose file. Keep your existing data volume and client URL.
 
@@ -254,10 +253,9 @@ would bind a **non-loopback** host with any of:
 - `client_auth.require = false` (no auth at all),
 - the built-in `sk-local-changeme` key still in the accepted set (it's public;
   it exists so a loopback dev run works with no setup),
-- an empty key set (e.g. `CODEXPROXY_API_KEYS=""` wiping the list).
+- an empty key set when the dashboard is disabled.
 
-On a loopback bind these are warnings instead. If you see `refusing to start:`
-in the logs, it's one of these three — the message names which.
+With the dashboard enabled, the public placeholder is discarded and client authentication must remain enabled, even on loopback. You can start with zero keys, but protected API requests are rejected until you create a key in the dashboard or configure one manually. Without the dashboard, local-only runs retain their existing auth options.
 
 ## Endpoints
 

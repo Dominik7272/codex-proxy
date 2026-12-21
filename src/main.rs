@@ -61,9 +61,13 @@ fn admin_credentials() -> anyhow::Result<Option<(String, String)>> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config_path = std::env::var("CODEXPROXY_CONFIG").unwrap_or_else(|_| "config.toml".into());
-    let config = Config::load(&config_path)?;
+    let mut config = Config::load(&config_path)?;
 
     init_logging(&config.logging.level, &config.logging.format);
+    let admin_credentials = admin_credentials()?;
+    if admin_credentials.is_some() {
+        prepare_dashboard_client_auth(&mut config)?;
+    }
 
     // One shared HTTP client for both refresh and forwarding.
     //
@@ -94,7 +98,6 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let http = http_builder.build().context("building HTTP client")?;
-    let admin_credentials = admin_credentials()?;
 
     // Cloud-deploy convenience: write auth.json from a secret if it's missing.
     // Only ever applies to `upstream.data_dir` itself — additional pool
@@ -180,12 +183,13 @@ async fn main() -> anyhow::Result<()> {
     // config.toml, so a cloud deploy that forgets CODEXPROXY_API_KEYS falls back
     // to the built-in default key while binding 0.0.0.0 — anyone who knows the
     // public placeholder could then spend the subscription. Refuse to start when
-    // exposed (non-loopback) without real auth; only warn on a loopback bind.
+    // exposed (non-loopback) without real auth unless the dashboard can
+    // provision the first key. Protected routes still require authentication.
     let uses_default_key = config
         .client_auth
         .keys
         .iter()
-        .any(|k| k.key == config::DEFAULT_CLIENT_KEY);
+        .any(|k| server::key_secret_matches(&k.key, config::DEFAULT_CLIENT_KEY));
     if is_loopback_host(&config.server.host) {
         if config.client_auth.require && uses_default_key {
             tracing::warn!(
@@ -204,7 +208,7 @@ async fn main() -> anyhow::Result<()> {
              'sk-local-changeme' — set CODEXPROXY_API_KEYS to strong secret(s)",
             config.server.host
         );
-    } else if config.client_auth.keys.is_empty() {
+    } else if config.client_auth.keys.is_empty() && admin.is_none() {
         anyhow::bail!(
             "refusing to start: binding non-loopback host {} with an empty client key set — \
              set CODEXPROXY_API_KEYS",
@@ -283,6 +287,17 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn prepare_dashboard_client_auth(config: &mut Config) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        config.client_auth.require,
+        "refusing to start: the admin UI requires client_auth.require=true"
+    );
+    config.client_auth.keys.retain(|key| {
+        !server::key_secret_matches(&key.key, config::DEFAULT_CLIENT_KEY)
+    });
     Ok(())
 }
 
