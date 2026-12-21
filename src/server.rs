@@ -421,17 +421,21 @@ fn reject_unknown_model(state: &AppState, ctx: &AccessCtx, model: &str) -> Optio
 
 #[cfg(test)]
 pub fn router(state: AppState) -> Router {
-    router_with_admin(state, None)
+    router_with_admin(state, None, false)
 }
 
-pub fn router_with_admin(state: AppState, admin: Option<Arc<crate::admin::Admin>>) -> Router {
+pub fn router_with_admin(
+    state: AppState,
+    admin: Option<Arc<crate::admin::Admin>>,
+    share_admin_listener: bool,
+) -> Router {
     // Lift Axum's 2 MB default body cap to the configured limit so large
     // contexts / base64 images aren't 413'd before we can proxy them.
     let body_limit = state.config.server.max_body_bytes;
     let auth_layer =
-        middleware::from_fn_with_state((state.config.clone(), admin), require_client_auth);
+        middleware::from_fn_with_state((state.config.clone(), admin.clone()), require_client_auth);
 
-    Router::new()
+    let api = Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/models/:model", get(model_by_id))
@@ -456,7 +460,13 @@ pub fn router_with_admin(state: AppState, admin: Option<Arc<crate::admin::Admin>
             post(chat_completions).route_layer(auth_layer),
         )
         .layer(DefaultBodyLimit::max(body_limit))
-        .with_state(state)
+        .with_state(state);
+    // Merge after applying route-specific layers so admin security headers and
+    // request limits do not affect the API, or vice versa.
+    match (share_admin_listener, admin) {
+        (true, Some(admin)) => api.merge(crate::admin::router(admin)),
+        _ => api,
+    }
 }
 
 /// A separate, minimal router for `/metrics` — deliberately NOT part of

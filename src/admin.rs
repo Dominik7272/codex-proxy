@@ -423,6 +423,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_listener_serves_dashboard_and_api_with_separate_auth() {
+        use crate::{fallback::FallbackChain, metrics::Metrics, server};
+
+        let dir = std::env::temp_dir().join(format!("codex-admin-test-{}", random_hex::<12>().unwrap()));
+        let mut config = Config::default();
+        config.upstream.data_dir = dir.to_string_lossy().into_owned();
+        let http = reqwest::Client::new();
+        let upstream = Arc::new(Upstream::new(&config.upstream, http.clone(), vec![]));
+        let admin = Admin::load(&config, upstream.clone(), http.clone(), EMAIL, PASSWORD, true)
+            .await
+            .unwrap();
+        let state = server::AppState {
+            fallback: Arc::new(FallbackChain::new(http, &config.fallback).unwrap()),
+            config: Arc::new(config),
+            upstream,
+            metrics: Arc::new(Metrics::new().unwrap()),
+            embeddings: None,
+        };
+        let isolated = server::router_with_admin(state.clone(), Some(admin.clone()), false);
+        let res = isolated.oneshot(Request::get("/").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        let app = server::router_with_admin(state, Some(admin), true);
+        for path in ["/", "/app.js", "/style.css", "/v1/models", "/health"] {
+            let res = app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            assert_eq!(res.headers().contains_key("content-security-policy"), !path.starts_with("/v1/") && path != "/health");
+        }
+        let token = signed_in(app.clone()).await;
+        assert_eq!(call(app.clone(), "GET", "/api/state", None, Value::Null).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(app.clone(), "GET", "/api/state", Some(&token), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(call(app.clone(), "POST", "/v1/chat/completions", Some(&token), Value::Null).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(app, "GET", "/metrics", None, Value::Null).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn admin_login_rejects_wrong_password() {
         let config = Config::default();
         let http = reqwest::Client::new();

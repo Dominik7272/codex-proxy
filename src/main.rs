@@ -124,19 +124,28 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let upstream = Arc::new(Upstream::new(&config.upstream, http.clone(), accounts));
+    let admin_addr = std::env::var("CODEXPROXY_ADMIN_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:9999".into());
+    let share_admin_listener = admin_addr == "shared";
     let admin = if let Some((email, password)) = admin_credentials {
         let insecure_http = std::env::var("CODEXPROXY_ADMIN_ALLOW_HTTP").as_deref() == Ok("1");
         let admin = admin::Admin::load(&config, upstream.clone(), http.clone(), &email,
             &password, !insecure_http).await?;
-        let addr = std::env::var("CODEXPROXY_ADMIN_ADDR").unwrap_or_else(|_| "127.0.0.1:9999".into());
-        let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding admin listener {addr}"))?;
-        tracing::info!("admin UI listening on http://{addr}");
-        let admin_router = admin::router(admin.clone());
-        tokio::spawn(async {
-            if let Err(e) = axum::serve(listener, admin_router).with_graceful_shutdown(shutdown_signal()).await {
-                tracing::error!(error = %e, "admin server stopped");
-            }
-        });
+        if !share_admin_listener {
+            let listener = tokio::net::TcpListener::bind(&admin_addr)
+                .await
+                .with_context(|| format!("binding admin listener {admin_addr}"))?;
+            tracing::info!("admin UI listening on http://{admin_addr}");
+            let admin_router = admin::router(admin.clone());
+            tokio::spawn(async {
+                if let Err(e) = axum::serve(listener, admin_router)
+                    .with_graceful_shutdown(shutdown_signal())
+                    .await
+                {
+                    tracing::error!(error = %e, "admin server stopped");
+                }
+            });
+        }
         Some(admin)
     } else { None };
     // Poll all accounts for quota telemetry and early/manual resets.
@@ -217,7 +226,10 @@ async fn main() -> anyhow::Result<()> {
             .await
             .with_context(|| format!("binding {addr}"))?;
         tracing::info!("listening on http://{addr}");
-        axum::serve(listener, server::router_with_admin(state, admin))
+        if share_admin_listener && admin.is_some() {
+            tracing::info!("admin UI available at http://{addr}/ on the API listener");
+        }
+        axum::serve(listener, server::router_with_admin(state, admin, share_admin_listener))
             .with_graceful_shutdown(shutdown_signal())
             .await
             .context("server error")

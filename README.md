@@ -31,7 +31,7 @@ docker run -d --name codex-proxy -p 8787:8787 \
   -e CODEXPROXY_DATA_DIR=/data \
   -e CODEXPROXY_API_KEYS="$KEY" \
   -e CODEXPROXY_AUTH_JSON="$(cat ~/.codex/auth.json)" \
-  ghcr.io/Dominik7272/codex-proxy:latest
+  ghcr.io/dominik7272/codex-proxy:latest
 ```
 
 Then send requests to `http://localhost:8787/v1` with that value as the bearer
@@ -65,34 +65,40 @@ No source checkout or build needed; Compose pulls the published GHCR image.
 ```yaml
 services:
   codex-proxy:
-    image: ghcr.io/Dominik7272/codex-proxy:latest
+    image: ghcr.io/dominik7272/codex-proxy:latest
     restart: unless-stopped
     ports:
-      - "8787:8787"
+      - "127.0.0.1:8787:8787"
       - "127.0.0.1:9090:9090"
-      - "127.0.0.1:9999:9999"
     volumes:
       - codex_data:/data
     environment:
       CODEXPROXY_DATA_DIR: /data
       CODEXPROXY_METRICS_HOST: 0.0.0.0
+      CODEXPROXY_API_KEYS: "${CODEXPROXY_API_KEYS:?Set a strong client API key}"
       CODEXPROXY_ADMIN_EMAIL: "${CODEXPROXY_ADMIN_EMAIL:?Set the admin email}"
       CODEXPROXY_ADMIN_PASSWORD: "${CODEXPROXY_ADMIN_PASSWORD:?Set the admin password}"
-      CODEXPROXY_ADMIN_ADDR: "0.0.0.0:9999"
+      CODEXPROXY_ADMIN_ADDR: "shared"
     mem_limit: 256m
 volumes:
   codex_data:
 ```
 
-Put the credentials in a `.env` file next to the compose file, run `docker compose up -d`, and check `curl localhost:8787/health`. The admin UI listens on port 9999, bound to loopback. Add accounts under **Edit accounts**; device sign-in needs the UI served over HTTPS (tunnel or reverse proxy), otherwise import an `auth.json`. The `codex_data` volume holds all state (credentials, admin config, metrics). Never run two instances against the same volume.
+1. Save the example as `compose.yaml`. Set `CODEXPROXY_API_KEYS`, `CODEXPROXY_ADMIN_EMAIL`, and `CODEXPROXY_ADMIN_PASSWORD` in a `.env` file next to it. Keep that file out of Git.
+2. Run `docker compose pull` and `docker compose up -d`. Check that it started with `curl http://127.0.0.1:8787/health`.
+3. Point your HTTPS reverse proxy or tunnel at `http://127.0.0.1:8787`. Open `https://your-domain/` for the dashboard and add an account under **Edit accounts**. Set your client's API base URL to `https://your-domain/v1` and use the client API key, not the dashboard password.
 
-`compose.admin.yaml` exists for adding the admin listener to an existing base stack or Portainer deployment.
+**Switching from port 9999?** Set `CODEXPROXY_ADMIN_ADDR=shared`, remove the Docker mapping for port 9999, and point your dashboard's tunnel or reverse proxy at port 8787. If you use `compose.admin.yaml` as an override, stop loading it and move the admin email and password into your main Compose file. Keep your existing data volume and client URL.
+
+The `codex_data` volume holds your accounts, admin settings, and any persisted metrics. Never run two instances against the same volume.
+
+`compose.admin.yaml` adds a separate admin listener on port 9999 to an existing base stack or Portainer deployment.
 
 ## Admin UI
 
 Set `CODEXPROXY_ADMIN_EMAIL` and `CODEXPROXY_ADMIN_PASSWORD` to enable the admin listener. With Docker Compose, merge `compose.admin.yaml` into the base stack and supply both variables through the shell, a local `.env` file, or Portainer's stack environment. Alternatively, set `CODEXPROXY_ADMIN_PASSWORD_FILE` instead of `CODEXPROXY_ADMIN_PASSWORD` and mount the file read-only. Keep credentials out of Git and use at least 12 characters. The proxy derives a salted PBKDF2-SHA256 verifier at startup. Sign-in sets an HttpOnly, SameSite=Strict, Secure cookie for an eight-hour session. Sign-out and proxy restarts invalidate sessions. The previous `CODEXPROXY_ADMIN_TOKEN` no longer grants access.
 
-The listener defaults to `127.0.0.1:9999`; `CODEXPROXY_ADMIN_ADDR` overrides the bind address. Keep it private and put HTTPS in front of it. For Docker, bind inside the container with `CODEXPROXY_ADMIN_ADDR=0.0.0.0:9999` and publish to host loopback by default (`127.0.0.1:9999:9999`). If your tunnel points to the host's LAN IP instead of loopback, set `CODEXPROXY_ADMIN_BIND_IP` to that IP in the Compose environment. Use `CODEXPROXY_ADMIN_ALLOW_HTTP=1` only for isolated development/demo instances or local transport over an SSH tunnel; do not send real credentials over plaintext LAN HTTP.
+Set `CODEXPROXY_ADMIN_ADDR=shared` to serve the dashboard at `/` on the API port (8787 by default). This makes the admin sign-in reachable anywhere the API is reachable, so use HTTPS and don't expose the plain HTTP origin publicly. Otherwise the separate listener defaults to `127.0.0.1:9999`; set `CODEXPROXY_ADMIN_ADDR` to a socket address to change it. For a separate listener in Docker, use `CODEXPROXY_ADMIN_ADDR=0.0.0.0:9999` and publish `127.0.0.1:9999:9999`. Use `CODEXPROXY_ADMIN_ALLOW_HTTP=1` only for isolated development/demo instances or local transport over an SSH tunnel; do not send real credentials over plaintext LAN HTTP.
 
 In **Edit accounts**, stage additions from `codex login` `auth.json` files, removals, and priority changes. **Save changes** applies the whole draft to routing; **Cancel** discards it. Removed accounts no longer receive new traffic; their credential files are retained on disk. New imports are stored under `.proxy-accounts` on the data volume. API key creation and revocation are separate from account editing. A newly issued key is shown once; only its digest is stored. Config/environment keys are still valid and are managed through their original source. Leave the admin credentials configured to keep managed keys and priority active. Back up `proxy-admin.json` and the account folders on the data volume alongside the existing metrics journal. Do not have a CLI or a second instance refresh tokens from the same credential files.
 
@@ -143,7 +149,7 @@ docker run -d --name codex-proxy \
   -e CODEXPROXY_DATA_DIR=/data \
   -e CODEXPROXY_METRICS_HOST=0.0.0.0 \
   -e CODEXPROXY_AUTH_JSON="$(cat ~/.codex/auth.json)" \
-  ghcr.io/Dominik7272/codex-proxy:latest
+  ghcr.io/dominik7272/codex-proxy:latest
 ```
 
 `GET /health` is unauthenticated and returns 200 whenever the proxy is up —
