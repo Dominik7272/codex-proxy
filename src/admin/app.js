@@ -98,14 +98,79 @@ function render(data) {
   if (!data.keys.length) empty($('keys'), 4, 'No API keys yet.');
 }
 async function refresh(){ const id = ++revision; const data = await api('state'); if (id === revision) render(data); }
+const priceFields = ['input', 'cached_input', 'output'];
+let activeView = 'overview', modelsRevision = 0;
+function setMenu(open) {
+  $('nav-links').hidden = !open;
+  $('menu-toggle').setAttribute('aria-expanded', String(open));
+}
+async function loadModels() {
+  const id = ++modelsRevision;
+  const data = await api('model-prices');
+  if (id !== modelsRevision || activeView !== 'models' || !signedIn) return;
+  const tbody = $('models');
+  tbody.replaceChildren();
+  for (const model of data.models) {
+    const row = el('tr');
+    const actions = el('td', '', 'right');
+    const cells = priceFields.map(field => el('td', model.price?.[field] == null ? 'Not set' : `$${model.price[field]}`, 'model-price'));
+    actions.append(button('Edit price', () => {
+      openDialog(`Edit price: ${model.id}`, 'Save price', 'price-fields', async () => {
+        const price = Object.fromEntries(priceFields.map(field => {
+          const input = $(`price-${field}`);
+          return [field, input.value === '' ? null : input.valueAsNumber];
+        }));
+        await api('model-prices', 'PUT', { id: model.id, price });
+        await loadModels().catch(err => status(`Price saved, but the list could not reload: ${err.message}`, true));
+        if (signedIn && $('status').textContent === '') status('Price saved.');
+      });
+      status();
+      for (const field of priceFields) $(`price-${field}`).value = model.price?.[field] ?? '';
+    }, `Edit price for ${model.id}`));
+    row.append(el('td', model.id, 'account'), ...cells, actions);
+    tbody.append(row);
+  }
+  if (!data.models.length) empty(tbody, 5, 'No models available.');
+}
+function showView(view, focus = false) {
+  activeView = view;
+  modelsRevision++;
+  setMenu(false);
+  for (const node of $('nav-links').querySelectorAll('[data-view]')) {
+    const selected = node.dataset.view === view;
+    $(node.dataset.view + '-view').hidden = !selected;
+    if (selected) node.setAttribute('aria-current', 'page');
+    else node.removeAttribute('aria-current');
+  }
+  if (focus) $(`${view}-view`).querySelector('h1').focus();
+  if (view === 'models') {
+    $('models').replaceChildren();
+    empty($('models'), 5, 'Loading models…');
+    loadModels().catch(err => {
+      if (!signedIn || activeView !== 'models') return;
+      $('models').replaceChildren();
+      empty($('models'), 5, err.message);
+    });
+  }
+}
+$('menu-toggle').onclick = () => setMenu($('nav-links').hidden);
+$('nav-links').onclick = e => {
+  const view = e.target.closest('[data-view]')?.dataset.view;
+  if (view) { status(); showView(view, true); }
+};
+document.addEventListener('click', e => { if (!e.target.closest('#navigation')) setMenu(false); });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !$('nav-links').hidden) { setMenu(false); $('menu-toggle').focus(); }
+});
 function showDashboard() {
-  signedIn = true; $('login').hidden = true; $('dashboard').hidden = false;
-  $('lock').hidden = false; $('lock').textContent = 'Sign out'; status();
+  signedIn = true; $('sign-in-view').hidden = true; $('dashboard').hidden = false;
+  $('lock').hidden = false; $('navigation').hidden = false; status();
 }
 function signedOut() {
   signedIn = false; revision++; draft = null; base = []; latest = null; if (modal.open) modal.close();
-  $('dashboard').hidden = true; $('lock').hidden = true; $('login').hidden = false;
-  $('accounts').replaceChildren(); $('keys').replaceChildren(); $('email').focus();
+  $('dashboard').hidden = true; $('lock').hidden = true; $('navigation').hidden = true; $('sign-in-view').hidden = false;
+  showView('overview');
+  $('accounts').replaceChildren(); $('keys').replaceChildren(); $('models').replaceChildren(); $('email').focus();
 }
 $('login').addEventListener('submit', async e => {
   e.preventDefault(); if(pending) return; pending = true;

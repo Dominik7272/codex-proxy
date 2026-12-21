@@ -21,6 +21,7 @@ use futures_util::{Stream, StreamExt};
 use serde_json::{json, Value};
 
 use crate::config::DefaultsConfig;
+use crate::admin::{usage_cost, Price};
 use crate::error::ProxyError;
 use crate::metrics::TokenUsage;
 use crate::observe::CompletionLog;
@@ -60,12 +61,25 @@ fn sse(value: Value) -> Bytes {
 }
 
 /// Translate one Codex event into zero or more chat.completion.chunk values.
+#[cfg(test)]
 fn translate_event(
     evt: &Value,
     id: &str,
     created: i64,
     model: &str,
     include_reasoning: bool,
+    st: &mut StreamState,
+) -> Vec<Value> {
+    translate_event_with_price(evt, id, created, model, include_reasoning, None, st)
+}
+
+fn translate_event_with_price(
+    evt: &Value,
+    id: &str,
+    created: i64,
+    model: &str,
+    include_reasoning: bool,
+    price: Option<&Price>,
     st: &mut StreamState,
 ) -> Vec<Value> {
     let etype = evt.get("type").and_then(Value::as_str).unwrap_or("");
@@ -161,7 +175,7 @@ fn translate_event(
             } else {
                 "stop"
             };
-            let usage = usage_from_completed(evt);
+            let usage = usage_with_cost(evt, price);
             let mut chunk = base(json!({}), Some(finish));
             chunk.as_object_mut().unwrap().insert("usage".into(), usage);
             out.push(chunk);
@@ -242,6 +256,17 @@ fn usage_from_completed(evt: &Value) -> Value {
     })
 }
 
+fn usage_with_cost(evt: &Value, price: Option<&Price>) -> Value {
+    let mut usage = usage_from_completed(evt);
+    if let Some(cost) = evt
+        .pointer("/response/usage")
+        .and_then(|u| usage_cost(u, price))
+    {
+        usage["cost"] = json!(cost);
+    }
+    usage
+}
+
 /// Re-stream an upstream Responses SSE body as chat.completion.chunk SSE.
 ///
 /// `log` is consumed when the stream finishes: token usage seen in the
@@ -260,6 +285,7 @@ pub fn stream_chat(
     defaults: DefaultsConfig,
     log: CompletionLog,
     max_event_bytes: usize,
+    price: Option<Price>,
 ) -> impl Stream<Item = Result<Bytes, ProxyError>> {
     let id = chunk_id();
     let created = now_secs();
@@ -308,7 +334,7 @@ pub fn stream_chat(
                 if evt.get("type").and_then(Value::as_str) == Some("response.completed") {
                     final_usage = usage_tokens(&evt);
                 }
-                for c in translate_event(&evt, &id, created, &model, include_reasoning, &mut st) {
+                for c in translate_event_with_price(&evt, &id, created, &model, include_reasoning, price.as_ref(), &mut st) {
                     yield sse(c);
                 }
             }
@@ -344,6 +370,7 @@ pub async fn collect_chat(
     model: String,
     defaults: DefaultsConfig,
     max_event_bytes: usize,
+    price: Option<Price>,
 ) -> Result<Value, ProxyError> {
     let id = chunk_id();
     let created = now_secs();
@@ -442,7 +469,7 @@ pub async fn collect_chat(
                     }
                 }
                 "response.completed" => {
-                    usage = usage_from_completed(&evt);
+                    usage = usage_with_cost(&evt, price.as_ref());
                 }
                 "response.failed" | "error" => {
                     let msg = evt
@@ -508,20 +535,64 @@ pub fn tee_responses(
     resp: reqwest::Response,
     log: CompletionLog,
     max_event_bytes: usize,
+    price: Option<Price>,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> {
     let status = resp.status().as_u16();
     try_stream! {
-        let mut scanner = SseUsageScanner::new(max_event_bytes);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut usage = None;
+        let mut gave_up = false;
         let mut body = resp.bytes_stream();
 
         while let Some(chunk) = body.next().await {
             let chunk = chunk.map_err(std::io::Error::other)?;
-            // Scan a copy for usage; the forwarded `chunk` is never modified.
-            scanner.push(&chunk);
-            yield chunk;
+            if gave_up {
+                yield chunk;
+                continue;
+            }
+            buf.extend_from_slice(&chunk);
+            if buf.len() > max_event_bytes {
+                tracing::warn!(
+                    buffered_bytes = buf.len(),
+                    limit = max_event_bytes,
+                    "SSE usage scanner buffer exceeded limit without an event boundary; \
+                     giving up on token-usage attribution for this response (bytes are \
+                     still forwarded to the client unaffected)"
+                );
+                yield Bytes::from(std::mem::take(&mut buf));
+                gave_up = true;
+                continue;
+            }
+            while let Some((pos, dlen)) = find_event_delimiter(&buf) {
+                let block: Vec<u8> = buf.drain(..pos + dlen).collect();
+                let text = String::from_utf8_lossy(&block);
+                if let Some(data) = extract_data(&text) {
+                    if let Ok(mut evt) = serde_json::from_str::<Value>(&data) {
+                        if evt.get("type").and_then(Value::as_str) == Some("response.completed") {
+                            usage = usage_tokens(&evt);
+                            if let Some(cost) = evt
+                                .pointer("/response/usage")
+                                .and_then(|u| usage_cost(u, price.as_ref()))
+                            {
+                                if let Some(obj) = evt
+                                    .pointer_mut("/response/usage")
+                                    .and_then(|v| v.as_object_mut())
+                                {
+                                    obj.insert("cost".into(), json!(cost));
+                                }
+                                yield Bytes::from(format!("data: {evt}\n\n"));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                yield Bytes::from(block);
+            }
         }
-
-        log.emit(status, scanner.usage);
+        if !buf.is_empty() {
+            yield Bytes::from(buf);
+        }
+        log.emit(status, usage);
     }
 }
 
@@ -533,6 +604,7 @@ pub fn tee_responses(
 /// `max_buf_bytes` — past that, an event boundary was never found (a
 /// misbehaving upstream), so scanning gives up for the rest of the response
 /// rather than buffering without limit.
+#[cfg(test)]
 struct SseUsageScanner {
     buf: Vec<u8>,
     usage: Option<TokenUsage>,
@@ -540,6 +612,7 @@ struct SseUsageScanner {
     gave_up: bool,
 }
 
+#[cfg(test)]
 impl SseUsageScanner {
     fn new(max_buf_bytes: usize) -> Self {
         Self {

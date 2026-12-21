@@ -363,13 +363,17 @@ fn downgrade_eligible(
 
 /// Upstream catalog plus aliases with available targets, or startup defaults.
 fn advertised_models(state: &AppState) -> Vec<String> {
-    let Some(mut models) = state.upstream.catalog_models() else {
+    model_ids(&state.upstream, &state.config.defaults.model_aliases)
+}
+
+pub(crate) fn model_ids(
+    upstream: &Upstream,
+    aliases: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let Some(mut models) = upstream.catalog_models() else {
         return SUPPORTED_MODELS.iter().map(|id| (*id).into()).collect();
     };
-    let aliases: Vec<_> = state
-        .config
-        .defaults
-        .model_aliases
+    let aliases: Vec<_> = aliases
         .iter()
         .filter(|(_, target)| models.contains(*target))
         .map(|(alias, _)| alias.clone())
@@ -459,6 +463,7 @@ pub fn router_with_admin(
             "/v1/chat/completions",
             post(chat_completions).route_layer(auth_layer),
         )
+        .layer(Extension(admin.clone()))
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state);
     // Merge after applying route-specific layers so admin security headers and
@@ -631,6 +636,7 @@ async fn model_by_id(State(state): State<AppState>, Path(model): Path<String>) -
 async fn responses(
     State(state): State<AppState>,
     Extension(ctx): Extension<AccessCtx>,
+    Extension(admin): Extension<Option<Arc<crate::admin::Admin>>>,
     headers: HeaderMap,
     body: bytes::Bytes,
 ) -> Result<Response, ProxyError> {
@@ -639,6 +645,7 @@ async fn responses(
     // 400s upstream and the request silently lands on the paid fallback. The
     // body is only rebuilt when an alias actually fires; every other request
     // is still forwarded byte-for-byte.
+    let requested_model = model_of(&body);
     let body = match alias_responses_model(&body, &state.config.defaults) {
         Some(rewritten) => bytes::Bytes::from(rewritten),
         None => body,
@@ -687,7 +694,13 @@ async fn responses(
     if let Some(key) = &key {
         log.set_affinity(key.source.as_str());
     }
-    let stream = tee_responses(upstream, log, state.config.server.max_body_bytes);
+    let price = match (admin, requested_model.as_deref(), info.model.as_deref()) {
+        (Some(admin), Some(requested), Some(resolved)) => {
+            admin.model_price(requested, resolved).await
+        }
+        _ => None,
+    };
+    let stream = tee_responses(upstream, log, state.config.server.max_body_bytes, price);
 
     let mut response = Response::builder()
         .status(status)
@@ -831,6 +844,7 @@ fn copy_relayed_headers(upstream: &reqwest::header::HeaderMap, out: &mut HeaderM
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(ctx): Extension<AccessCtx>,
+    Extension(admin): Extension<Option<Arc<crate::admin::Admin>>>,
     headers: HeaderMap,
     body: bytes::Bytes,
 ) -> Result<Response, ProxyError> {
@@ -912,10 +926,19 @@ async fn chat_completions(
     }
 
     let max_event_bytes = state.config.server.max_body_bytes;
+    let price = if let Some(admin) = admin {
+        let resolved = codex_body
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&echo_model);
+        admin.model_price(&echo_model, resolved).await
+    } else {
+        None
+    };
     if client_wants_stream {
         // The stream owns `log` and emits the completion line (with usage) when
         // it finishes draining.
-        let stream = stream_chat(upstream, echo_model, defaults, log, max_event_bytes);
+        let stream = stream_chat(upstream, echo_model, defaults, log, max_event_bytes, price);
         Ok(Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", "text/event-stream")
@@ -926,7 +949,7 @@ async fn chat_completions(
                     .into_response()
             }))
     } else {
-        let json = match collect_chat(upstream, echo_model, defaults, max_event_bytes).await {
+        let json = match collect_chat(upstream, echo_model, defaults, max_event_bytes, price).await {
             Ok(json) => json,
             Err(e) => {
                 log.emit(e.status().as_u16(), None);
@@ -2760,6 +2783,12 @@ mod tests {
     /// Build a router (and keep its metrics) from a fully custom config — the
     /// guardrail tests flip `[models]` switches the other helpers don't expose.
     fn guarded_router(config: Config) -> (axum::Router, Arc<Metrics>) {
+        let state = guarded_state(config);
+        let metrics = state.metrics.clone();
+        (router(state), metrics)
+    }
+
+    fn guarded_state(config: Config) -> AppState {
         let http = reqwest::Client::new();
         let auth = AuthManager::load(
             &config.upstream,
@@ -2775,14 +2804,13 @@ mod tests {
         let fallback =
             Arc::new(FallbackChain::new(http, &config.fallback).expect("build fallback chain"));
         let metrics = Arc::new(Metrics::new().expect("build metrics"));
-        let app = router(AppState {
+        AppState {
             config: Arc::new(config),
             upstream,
             fallback,
-            metrics: metrics.clone(),
+            metrics,
             embeddings: None,
-        });
-        (app, metrics)
+        }
     }
 
     fn guarded_config(pool_url: &str, fallback_url: &str, cooldown_secs: u64) -> Config {
@@ -3240,6 +3268,39 @@ mod tests {
     // ---- conversation affinity: prompt_cache_key, sticky fallback, cache metrics ----
 
     const COMPLETED_SSE: &str = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1000,\"output_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":800,\"cache_write_tokens\":150}}}}\n\n";
+
+    #[tokio::test]
+    async fn configured_rates_are_returned_as_usage_cost() {
+        let sse = concat!("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n", "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1000,\"output_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":800}}}}\n\n");
+        let pool = start_model_aware_upstream(vec![("gpt-6-astra", StatusCode::OK, sse)]).await;
+        let fallback = start_model_aware_upstream(vec![]).await;
+        let mut config = guarded_config(&pool.base_url, &fallback.base_url, 30);
+        let dir = write_test_auth_json("pricing-test").with_extension("prices");
+        std::fs::create_dir_all(&dir).unwrap();
+        config.upstream.data_dir = dir.to_string_lossy().into_owned();
+        std::fs::write(dir.join("proxy-admin.json"), br#"{"model_prices":{"gpt-6-astra":{"input":4,"cached_input":1,"output":40}}}"#).unwrap();
+        let state = guarded_state(config);
+        let admin = crate::admin::Admin::load(&state.config, state.upstream.clone(), reqwest::Client::new(), "fixture@example.test", "fixture-passphrase", false).await.unwrap();
+        let app = super::router_with_admin(state, Some(admin), false);
+
+        for (request, pointer, stream) in [
+            (chat_request(json!([{"role":"user","content":"hi"}]), json!({"stream":false})), "/usage/cost", false),
+            (chat_request(json!([{"role":"user","content":"hi"}]), json!({})), "/usage/cost", true),
+            (HttpRequest::post("/v1/responses").header("Authorization", "Bearer test-key").header("Content-Type", "application/json").body(Body::from(r#"{"model":"gpt-6-astra","stream":true}"#)).unwrap(), "/response/usage/cost", true),
+        ] {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_string(response).await;
+            let cost = if stream {
+                body.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line.strip_prefix("data: ")?).ok())
+                    .find_map(|value| value.pointer(pointer)?.as_f64())
+            } else {
+                serde_json::from_str::<serde_json::Value>(&body).unwrap().pointer(pointer).and_then(|v| v.as_f64())
+            };
+            assert_eq!(cost, Some(0.002), "{body}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn chat_request(messages: serde_json::Value, extra: serde_json::Value) -> HttpRequest<Body> {
         let mut body = json!({"model": "gpt-6-astra", "messages": messages, "stream": true});

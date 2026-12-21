@@ -3,3 +3,6 @@
 .account-actions{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}.remove-account{margin-left:8px;color:#a32222;padding:3px 8px}
 
 #connect-fields,#file-import{margin-top:12px}#device-instructions{margin-top:8px}#device-code{font-family:monospace}
+#sign-in-view{max-width:400px;margin:clamp(24px,8vh,84px) auto 0}#sign-in-view .intro{text-align:center}.sign-in button{width:100%}#sign-in-view:not([hidden])~#status{max-width:400px;margin-inline:auto}
+.navigation{position:relative}.navigation #menu-toggle{margin:0;padding:7px;display:grid;place-items:center}.navigation nav{position:absolute;z-index:2;top:calc(100% + 9px);left:0;min-width:200px;background:#fff;border:1px solid var(--border);border-radius:8px;padding:5px;box-shadow:0 6px 20px #20252d18}.navigation nav button{width:100%;margin:0;border:0;text-align:left;background:transparent}.navigation nav button:hover,.navigation nav button[aria-current]{background:var(--soft);color:var(--blue)}.model-price{font-variant-numeric:tabular-nums}
+@media(max-width:600px){.top{gap:10px}.top .subtle{display:none}}

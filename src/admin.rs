@@ -1,6 +1,8 @@
 mod accounts;
 mod device;
 mod login;
+mod prices;
+pub(crate) use prices::{usage_cost, Price};
 pub(crate) use accounts::account_pool;
 
 use std::{
@@ -37,6 +39,7 @@ struct Settings {
     keys: BTreeMap<String, ManagedKey>,
     removed_accounts: HashSet<String>,
     managed_accounts: HashSet<String>,
+    model_prices: BTreeMap<String, prices::Price>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -49,6 +52,8 @@ struct ManagedKey {
 pub struct Admin {
     upstream: Arc<Upstream>,
     config: UpstreamConfig,
+    model_aliases: std::collections::HashMap<String, String>,
+    extra_models: Vec<String>,
     http: reqwest::Client,
     dir: PathBuf,
     legacy: Vec<ClientKey>,
@@ -78,6 +83,8 @@ impl Admin {
         Ok(Arc::new(Self {
             upstream,
             config: config.upstream.clone(),
+            model_aliases: config.defaults.model_aliases.clone(),
+            extra_models: config.models.extra.clone(),
             http,
             dir,
             legacy: config.client_auth.keys.clone(),
@@ -97,6 +104,11 @@ impl Admin {
             }
         }
         matched
+    }
+
+    pub(crate) async fn model_price(&self, requested: &str, resolved: &str) -> Option<Price> {
+        let settings = self.settings.lock().await;
+        settings.model_prices.get(requested).or_else(|| settings.model_prices.get(resolved)).cloned()
     }
 
     fn save(&self, settings: &Settings) -> anyhow::Result<()> {
@@ -126,6 +138,7 @@ fn random_hex<const N: usize>() -> anyhow::Result<String> {
 pub fn router(admin: Arc<Admin>) -> Router {
     let api = Router::new()
         .route("/api/state", get(state))
+        .route("/api/model-prices", get(prices::list).put(prices::save))
         .route("/api/device-login", post(device::start))
         .route(
             "/api/device-login/:id",
@@ -477,6 +490,37 @@ mod tests {
         let path = format!("/api/keys/{}", key["id"].as_str().unwrap());
         assert_eq!(call(app.clone(), "DELETE", &path, Some(&token), Value::Null).await.0, StatusCode::NO_CONTENT);
         assert_eq!(status(secret).await, StatusCode::UNAUTHORIZED);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_prices_require_login_and_survive_restart() {
+        let dir = std::env::temp_dir().join(format!("codex-prices-{}", random_hex::<12>().unwrap()));
+        let mut config = Config::default();
+        config.upstream.data_dir = dir.to_string_lossy().into_owned();
+        let http = reqwest::Client::new();
+        let upstream = Arc::new(Upstream::new(&config.upstream, http.clone(), vec![]));
+        let make_app = || async {
+            router(Admin::load(&config, upstream.clone(), http.clone(), EMAIL, PASSWORD, true).await.unwrap())
+        };
+        let app = make_app().await;
+        let token = signed_in(app.clone()).await;
+        let path = "/api/model-prices";
+        let (status, data) = call(app.clone(), "GET", path, Some(&token), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let model = data["models"][0]["id"].as_str().unwrap();
+        let price = json!({"input":1.25,"cached_input":0.0,"output":null});
+        let body = json!({"id":model,"price":price});
+        assert_eq!(call(app.clone(), "PUT", path, None, body.clone()).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(app.clone(), "PUT", path, Some(&token), json!({"id":model,"price":{"input":-1}})).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(app, "PUT", path, Some(&token), body).await.0, StatusCode::NO_CONTENT);
+        let app = make_app().await;
+        let token = signed_in(app.clone()).await;
+        let (_, data) = call(app.clone(), "GET", path, Some(&token), Value::Null).await;
+        assert_eq!(data["models"][0]["price"], price);
+        assert_eq!(call(app.clone(), "PUT", path, Some(&token), json!({"id":model,"price":null})).await.0, StatusCode::NO_CONTENT);
+        let (_, data) = call(app, "GET", path, Some(&token), Value::Null).await;
+        assert!(data["models"][0]["price"].is_null());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
