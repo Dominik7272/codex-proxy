@@ -224,6 +224,10 @@ impl CompletionLog {
     /// when known; `None` when the upstream never reported it (e.g. an error
     /// before `response.completed`, or a passthrough body we don't parse).
     pub fn emit(&self, status: u16, usage: Option<TokenUsage>) {
+        self.emit_cost(status, usage, None);
+    }
+
+    pub fn emit_cost(&self, status: u16, usage: Option<TokenUsage>, cost: Option<f64>) {
         let duration_ms = self.started.elapsed().as_millis() as u64;
         let tokens = usage.unwrap_or_default();
         let (prompt, completion) = (tokens.prompt, tokens.completion);
@@ -253,6 +257,7 @@ impl CompletionLog {
             status,
             usage,
             duration_secs: duration_ms as f64 / 1000.0,
+            cost,
         });
     }
 }

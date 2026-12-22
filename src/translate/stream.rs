@@ -293,6 +293,7 @@ pub fn stream_chat(
 
     try_stream! {
         let mut final_usage: Option<TokenUsage> = None;
+        let mut final_cost: Option<f64> = None;
         // Opening role chunk.
         yield sse(json!({
             "id": id,
@@ -333,6 +334,9 @@ pub fn stream_chat(
                 };
                 if evt.get("type").and_then(Value::as_str) == Some("response.completed") {
                     final_usage = usage_tokens(&evt);
+                    final_cost = evt
+                        .pointer("/response/usage")
+                        .and_then(|u| usage_cost(u, price.as_ref()));
                 }
                 for c in translate_event_with_price(&evt, &id, created, &model, include_reasoning, price.as_ref(), &mut st) {
                     yield sse(c);
@@ -341,7 +345,7 @@ pub fn stream_chat(
         }
 
         // Stream drained cleanly: attribute the tokens this request spent.
-        log.emit(200, final_usage);
+        log.emit_cost(200, final_usage, final_cost);
 
         // If upstream produced nothing, surface a visible note so the client
         // doesn't hang on an empty assistant message. Headers are already sent,
@@ -541,6 +545,7 @@ pub fn tee_responses(
     try_stream! {
         let mut buf: Vec<u8> = Vec::new();
         let mut usage = None;
+        let mut cost = None;
         let mut gave_up = false;
         let mut body = resp.bytes_stream();
 
@@ -570,10 +575,10 @@ pub fn tee_responses(
                     if let Ok(mut evt) = serde_json::from_str::<Value>(&data) {
                         if evt.get("type").and_then(Value::as_str) == Some("response.completed") {
                             usage = usage_tokens(&evt);
-                            if let Some(cost) = evt
+                            cost = evt
                                 .pointer("/response/usage")
-                                .and_then(|u| usage_cost(u, price.as_ref()))
-                            {
+                                .and_then(|u| usage_cost(u, price.as_ref()));
+                            if let Some(cost) = cost {
                                 if let Some(obj) = evt
                                     .pointer_mut("/response/usage")
                                     .and_then(|v| v.as_object_mut())
@@ -592,7 +597,7 @@ pub fn tee_responses(
         if !buf.is_empty() {
             yield Bytes::from(buf);
         }
-        log.emit(status, usage);
+        log.emit_cost(status, usage, cost);
     }
 }
 

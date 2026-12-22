@@ -956,7 +956,11 @@ async fn chat_completions(
                 return Err(e);
             }
         };
-        log.emit(StatusCode::OK.as_u16(), usage_pair(&json));
+        log.emit_cost(
+            StatusCode::OK.as_u16(),
+            usage_pair(&json),
+            json.pointer("/usage/cost").and_then(serde_json::Value::as_f64),
+        );
         Ok(Json(json).into_response())
     }
 }
@@ -3280,6 +3284,7 @@ mod tests {
         config.upstream.data_dir = dir.to_string_lossy().into_owned();
         std::fs::write(dir.join("proxy-admin.json"), br#"{"model_prices":{"gpt-6-astra":{"input":4,"cached_input":1,"output":40}}}"#).unwrap();
         let state = guarded_state(config);
+        let metrics = state.metrics.clone();
         let admin = crate::admin::Admin::load(&state.config, state.upstream.clone(), reqwest::Client::new(), "fixture@example.test", "fixture-passphrase", false).await.unwrap();
         let app = super::router_with_admin(state, Some(admin), false);
 
@@ -3299,6 +3304,8 @@ mod tests {
             };
             assert_eq!(cost, Some(0.002), "{body}");
         }
+        let text = String::from_utf8(metrics.encode().1).unwrap();
+        assert!(text.contains("codexproxy_cost_usd_total{account=\"test-account\",client=\"key-f500c7c7\",model=\"gpt-6-astra\"} 0.006"), "{text}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

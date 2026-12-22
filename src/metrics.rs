@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 enum Event {
     SeedCounter { name: String, labels: Vec<String>, value: u64 },
     SeedHistogram { labels: Vec<String>, count: u64, sum: f64, buckets: Vec<(f64, u64)> },
-    Request { endpoint: String, client: String, account: String, model: String, status: u16, usage: Option<TokenUsage>, duration_secs: f64 },
+    Request { endpoint: String, client: String, account: String, model: String, status: u16, usage: Option<TokenUsage>, duration_secs: f64, #[serde(default)] cost: Option<f64> },
     Failover { client: String, model: String, reason: String, fallback: String },
     Downgrade { client: String, from: String, to: String, served: bool },
     Rejected { client: String, reason: String },
@@ -22,7 +22,7 @@ enum Event {
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
 use prometheus::{
-    Encoder, GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry, TextEncoder,
+    CounterVec, Encoder, GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry, TextEncoder,
 };
 
 use crate::upstream::{AccountStatus, ACCOUNT_STATES};
@@ -62,12 +62,14 @@ pub struct RequestOutcome<'a> {
     pub status: u16,
     pub usage: Option<TokenUsage>,
     pub duration_secs: f64,
+    pub cost: Option<f64>,
 }
 
 pub struct Metrics {
     registry: Registry,
     requests_total: IntCounterVec,
     tokens_total: IntCounterVec,
+    cost_usd_total: CounterVec,
     request_duration_seconds: HistogramVec,
     failovers_total: IntCounterVec,
     model_downgrades_total: IntCounterVec,
@@ -97,6 +99,15 @@ impl Metrics {
             &["client", "account", "model", "kind"],
         )?;
         registry.register(Box::new(tokens_total.clone()))?;
+
+        let cost_usd_total = CounterVec::new(
+            Opts::new(
+                "codexproxy_cost_usd_total",
+                "Estimated upstream cost in USD from the prices configured for each model, or the provider's reported cost",
+            ),
+            &["client", "account", "model"],
+        )?;
+        registry.register(Box::new(cost_usd_total.clone()))?;
 
         // LLM requests are frequently long-lived streams (many seconds to a
         // few minutes), not the sub-second REST calls Prometheus client
@@ -150,6 +161,7 @@ impl Metrics {
             registry,
             requests_total,
             tokens_total,
+            cost_usd_total,
             request_duration_seconds,
             failovers_total,
             model_downgrades_total,
@@ -214,7 +226,7 @@ impl Metrics {
                 vec.with_label_values(&refs).inc_by(value);
             }
             Event::SeedHistogram { labels, count, sum, buckets } => self.histogram_seed.lock().unwrap().push((labels, count, sum, buckets)),
-            Event::Request { endpoint, client, account, model, status, usage, duration_secs } => self.record(RequestOutcome { endpoint: &endpoint, client: &client, account: &account, model: &model, status, usage, duration_secs }),
+            Event::Request { endpoint, client, account, model, status, usage, duration_secs, cost } => self.record(RequestOutcome { endpoint: &endpoint, client: &client, account: &account, model: &model, status, usage, duration_secs, cost }),
             Event::Failover { client, model, reason, fallback } => self.record_failover(&client, &model, &reason, &fallback),
             Event::Downgrade { client, from, to, served } => self.record_downgrade(&client, &from, &to, served),
             Event::Rejected { client, reason } => self.record_rejected(&client, &reason),
@@ -224,7 +236,7 @@ impl Metrics {
     /// Record one completed request. Called once from
     /// `CompletionLog::emit`, mirroring exactly what that call already logs.
     pub fn record(&self, outcome: RequestOutcome) {
-        self.persist(&Event::Request { endpoint: outcome.endpoint.into(), client: outcome.client.into(), account: outcome.account.into(), model: outcome.model.into(), status: outcome.status, usage: outcome.usage, duration_secs: outcome.duration_secs });
+        self.persist(&Event::Request { endpoint: outcome.endpoint.into(), client: outcome.client.into(), account: outcome.account.into(), model: outcome.model.into(), status: outcome.status, usage: outcome.usage, duration_secs: outcome.duration_secs, cost: outcome.cost });
         let status = outcome.status.to_string();
         self.requests_total
             .with_label_values(&[
@@ -243,6 +255,11 @@ impl Metrics {
                 outcome.model,
             ])
             .observe(outcome.duration_secs);
+        if let Some(cost) = outcome.cost.filter(|cost| *cost > 0.0) {
+            self.cost_usd_total
+                .with_label_values(&[outcome.client, outcome.account, outcome.model])
+                .inc_by(cost);
+        }
         if let Some(usage) = outcome.usage {
             self.tokens_total
                 .with_label_values(&[outcome.client, outcome.account, outcome.model, "prompt"])
@@ -503,7 +520,7 @@ mod tests {
         let event = Event::SeedHistogram { labels: vec!["/v1/responses".into(),"alice".into(),"data".into(),"model".into()], count: 2, sum: 3.0, buckets: bounds.iter().map(|v|(*v, if *v >= 2.5 {2} else {0})).collect() };
         std::fs::write(&path, format!("{}\n", serde_json::to_string(&event).unwrap())).unwrap();
         let m = Metrics::persistent(&path).unwrap();
-        m.record(RequestOutcome { endpoint: "/v1/responses", client: "alice", account: "data", model: "model", status: 200, usage: None, duration_secs: 1.0 });
+        m.record(RequestOutcome { endpoint: "/v1/responses", client: "alice", account: "data", model: "model", status: 200, usage: None, duration_secs: 1.0, cost: None });
         let text = String::from_utf8(m.encode().1).unwrap();
         assert!(text.contains("} 4\n"), "sum missing: {text}");
         assert!(text.contains("} 3\n"), "count missing: {text}");
@@ -532,7 +549,7 @@ mod tests {
     fn completed_request_survives_reopening_metrics() {
         let path = std::env::temp_dir().join(format!("codex-metrics-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let m = Metrics::persistent(&path).unwrap();
-        m.record(RequestOutcome { endpoint: "/v1/responses", client: "alice", account: "data", model: "test", status: 200, usage: Some(TokenUsage::new(123, 45)), duration_secs: 2.5 });
+        m.record(RequestOutcome { endpoint: "/v1/responses", client: "alice", account: "data", model: "test", status: 200, usage: Some(TokenUsage::new(123, 45)), duration_secs: 2.5, cost: None });
         let before = m.encode().1;
         drop(m);
         let restored = Metrics::persistent(&path).unwrap();
@@ -551,6 +568,7 @@ mod tests {
             status: 200,
             usage: Some(TokenUsage::new(10, 20)),
             duration_secs: 1.5,
+            cost: None,
         });
 
         let requests = metrics.registry.gather();
@@ -598,6 +616,7 @@ mod tests {
             status: 429,
             usage: None,
             duration_secs: 0.05,
+            cost: None,
         });
 
         // No sample was ever recorded for this metric, so a never-observed
@@ -686,6 +705,7 @@ mod tests {
             status: 200,
             usage: Some(TokenUsage::new(1, 2)),
             duration_secs: 0.1,
+            cost: None,
         });
 
         let (content_type, body) = metrics.encode();
