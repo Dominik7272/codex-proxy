@@ -173,7 +173,7 @@ impl AppState {
                 let failover_model = model.unwrap_or(&dispatched_model);
                 self.metrics.record_failover(
                     &ctx.client,
-                    metric_model_label(failover_model),
+                    metric_model_label(&self.upstream, &self.config, failover_model),
                     reason.as_str(),
                     &fallback_fwd.account,
                 );
@@ -315,8 +315,8 @@ impl AppState {
             let served = matches!(&result, Ok(fwd) if fwd.response.status().is_success());
             self.metrics.record_downgrade(
                 &ctx.client,
-                metric_model_label(&current),
-                metric_model_label(next),
+                metric_model_label(&self.upstream, &self.config, &current),
+                metric_model_label(&self.upstream, &self.config, next),
                 served,
             );
             tracing::warn!(
@@ -580,16 +580,28 @@ fn model_object(id: &str) -> serde_json::Value {
 }
 
 /// Clamp a client-supplied model string to a bounded metric-label value.
-/// `req.model` in `/v1/chat/completions` is arbitrary client input (echoed
-/// back verbatim in the response, which is fine for a JSON field but NOT for
-/// a Prometheus label — an unrecognized value would mint a new time series
-/// per distinct string, e.g. an attacker or a misconfigured client hammering
-/// the registry/Mimir with unbounded cardinality). Anything outside
-/// `SUPPORTED_MODELS` collapses to `"other"`; the access *log* still records
-/// the real requested model separately (that's fine, log lines aren't
-/// aggregated into label-indexed series).
-fn metric_model_label(model: &str) -> &str {
-    if SUPPORTED_MODELS.contains(&model) {
+/// Allowed values are the built-in model list, configured aliases, and the
+/// live catalog fetched from the upstream accounts. Anything else collapses
+/// to `"other"` so arbitrary client strings cannot mint unbounded time series.
+/// The access *log* still records the real requested model separately.
+fn metric_model_label<'a>(upstream: &Upstream, config: &Config, model: &'a str) -> &'a str {
+    let catalog = upstream.catalog_models();
+    metric_model_label_in(
+        model,
+        &config.defaults.model_aliases,
+        catalog.as_ref(),
+    )
+}
+
+fn metric_model_label_in<'a>(
+    model: &'a str,
+    aliases: &std::collections::HashMap<String, String>,
+    catalog: Option<&std::collections::BTreeSet<String>>,
+) -> &'a str {
+    if SUPPORTED_MODELS.contains(&model)
+        || aliases.contains_key(model)
+        || catalog.is_some_and(|models| models.contains(model))
+    {
         model
     } else {
         "other"
@@ -667,7 +679,7 @@ async fn responses(
     // from the `inspect` scan above (post-alias); `-` = the body had none.
     // Started before forwarding, so the duration covers the first-output wait.
     let model = observe::truncate(info.model.as_deref().unwrap_or("-"));
-    let metric_model = metric_model_label(&model).to_string();
+    let metric_model = metric_model_label(&state.upstream, &state.config, &model).to_string();
     let mut log = CompletionLog::new(
         ctx,
         "/v1/responses",
@@ -786,7 +798,7 @@ async fn forward_aux_json(
         }
     }
     let model = observe::truncate(info.model.as_deref().unwrap_or("-"));
-    let metric_model = metric_model_label(&model).to_string();
+    let metric_model = metric_model_label(&state.upstream, &state.config, &model).to_string();
     let key = affinity::resolve(headers, info.key);
     let mut log = CompletionLog::new(ctx, path, model, metric_model, state.metrics.clone());
     let fwd = match state
@@ -857,7 +869,7 @@ async fn chat_completions(
         ctx,
         "/v1/chat/completions",
         echo_model.clone(),
-        metric_model_label(&echo_model),
+        metric_model_label(&state.upstream, &state.config, &echo_model),
         state.metrics.clone(),
     );
 
@@ -1415,13 +1427,19 @@ mod tests {
         // A metric label must be bounded regardless of what a client sends —
         // otherwise arbitrary `model` strings would mint unbounded Prometheus
         // time series (see codexproxy_requests_total{model=...}).
-        assert_eq!(super::metric_model_label("gpt-6-astra"), "gpt-6-astra");
-        assert_eq!(super::metric_model_label("gpt-5.6-luna"), "gpt-5.6-luna");
+        let none = std::collections::HashMap::new();
+        assert_eq!(super::metric_model_label_in("gpt-6-astra", &none, None), "gpt-6-astra");
+        assert_eq!(super::metric_model_label_in("gpt-5.6-luna", &none, None), "gpt-5.6-luna");
         assert_eq!(
-            super::metric_model_label("literally-anything-a-client-sends"),
+            super::metric_model_label_in("literally-anything-a-client-sends", &none, None),
             "other"
         );
-        assert_eq!(super::metric_model_label(""), "other");
+        assert_eq!(super::metric_model_label_in("", &none, None), "other");
+        let catalog = std::collections::BTreeSet::from(["gpt-6.3-astra".to_string()]);
+        assert_eq!(
+            super::metric_model_label_in("gpt-6.3-astra", &none, Some(&catalog)),
+            "gpt-6.3-astra"
+        );
     }
 
     #[tokio::test]
